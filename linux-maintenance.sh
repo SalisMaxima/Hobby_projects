@@ -3,7 +3,7 @@
 # Linux Mint Maintenance and Cleanup Script
 # Discovers cleanup opportunities and performs maintenance tasks
 
-set -e
+# Don't use set -e - we want the script to continue even if some commands fail
 
 # Colors for output
 RED='\033[0;31m'
@@ -98,12 +98,11 @@ check_orphaned_packages() {
 
     # Check for packages that can be auto-removed
     echo -e "\n${YELLOW}Checking for auto-removable packages...${NC}"
-    autoremove_count=$(apt-get --dry-run autoremove 2>/dev/null | grep -Po '^\d+(?= upgraded)' || echo "0")
-    if [ "$autoremove_count" != "0" ]; then
+    if apt-get --dry-run autoremove 2>/dev/null | grep -q "0 to remove"; then
+        print_success "No auto-removable packages"
+    else
         echo -e "Found packages that can be auto-removed"
         echo -e "${GREEN}To clean:${NC} sudo apt-get autoremove"
-    else
-        print_success "No auto-removable packages"
     fi
 }
 
@@ -112,7 +111,7 @@ check_journal_logs() {
     print_header "System Journal Logs"
 
     if command -v journalctl &> /dev/null; then
-        journal_size=$(journalctl --disk-usage 2>/dev/null | grep -oP '\d+\.\d+[A-Z]' || echo "unknown")
+        journal_size=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9]+\.[0-9]+[A-Z]+' | head -1 || echo "unknown")
         echo -e "Journal size: ${YELLOW}$journal_size${NC}"
         echo -e "\n${GREEN}To clean old logs:${NC}"
         echo -e "  sudo journalctl --vacuum-time=7d    # Keep last 7 days"
