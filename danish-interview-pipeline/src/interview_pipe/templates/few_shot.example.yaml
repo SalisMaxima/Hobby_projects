@@ -1,0 +1,9 @@
+# Kortfattede før/efter-eksempler på tilbagevendende sprog- og stemmevaner.
+# Hold listen kompakt (anbefalet maks. 8 eksempler) for ikke at overbelaste en 9B-model.
+examples:
+  - raw: "Jamen øh så gik vi jo altså ned til til brugsen om lørdagen og øh ja, det var sgu en god tid."
+    polished: "Jamen, så gik vi ned til brugsen om lørdagen, og ja, det var sgu en god tid."
+    note: "Fjern fyldord og gentagelser, men bevar 'jamen' og 'sgu' for stemmens skyld."
+  - raw: "Det var i øh 1967, tror jeg nok, hvor vi flyttede til Vester Næbel."
+    polished: "Det var i 1967, tror jeg nok, hvor vi flyttede til Vester Nebel."
+    note: "Bevar årstal og usikkerhed ('tror jeg nok'), ret bynavn fra ordlisten."
