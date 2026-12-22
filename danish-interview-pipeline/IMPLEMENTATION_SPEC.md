@@ -186,35 +186,36 @@ danish-interview-pipeline/
 
 #### Preflight Command (`interview-pipe preflight --stage <asr|polish>`)
 1. Verify `ffmpeg` and `ffprobe` exist on `PATH`.
-2. Verify source audio exists in `audio/original/` and record/verify its SHA-256 in `manifest.json`.
+2. Verify source audio exists in `audio/original/` and record/verify its SHA-256 in `manifest.json` (also re-verified immediately before `preprocess` touches working WAVs).
 3. Query `nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits`.
-4. If `--stage asr` and free VRAM `< 8000 MiB`: check if Ollama is running; if configured (`auto_unload_ollama: true`), send `POST /api/generate` with `keep_alive: 0` for any loaded model (via `GET /api/ps`) and re-check VRAM. Fail loudly with actionable instructions if VRAM remains insufficient.
-5. If `--stage polish`: ping `<llm_base_url>/models` and verify the configured model is reachable.
+4. If `--stage asr`: whenever `llm.auto_unload_ollama_before_asr: true`, **always** query local Ollama's `GET /api/ps` and unload any resident model (`keep_alive: 0`) even if free VRAM appears above `8000 MiB` (prevents partially offloaded models from persisting). Then independently re-query `nvidia-smi` and fail loudly if free VRAM `< 8000 MiB`.
+5. If `--stage polish`: validate that `llm.base_url` / `llm.ollama_base_url` are **loopback-only** (`localhost`, `127.0.0.1`, `::1`, no credentials), bypass HTTP proxies, reject all HTTP redirects, and ping `/models` (`llama-server`) or `/api/tags` (`is_ollama: true`).
 
 ---
 
 ### 5.2 Stage 1: Audio Preprocessing & VAD Utterance Segmentation
 
 #### 5.2.1 Audio Normalization
-Convert `audio/original/<input>` into `audio/master_16k.wav`:
+First verify source SHA-256 against `manifest.json`, then convert `audio/original/<input>` into `audio/master_16k.wav`:
 ```bash
 ffmpeg -y -i audio/original/interview.mp3 \
   -vn -ac 1 -ar 16000 \
   -af "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11" \
   -c:a pcm_s16le audio/master_16k.wav
 ```
-- **Dual-track mode (`stereo_speaker_split: true`):** If recorded with two separate microphones on Left/Right channels, extract `master_ch0_16k.wav` and `master_ch1_16k.wav` independently and skip statistical diarization (speaker attribution becomes exact).
-- **Pilot mode (`--pilot-seconds 300`):** Optionally generate `master_16k.wav` from only the first 5 minutes (`-t 300`) so the entire pipeline can be validated end-to-end before running a multi-hour recording.
+- **Dual-track mode (`stereo_speaker_split: true`):** Extract `master_ch0_16k.wav` and `master_ch1_16k.wav` independently **and** retain the mixed `master_16k.wav` for timeline-aligned HTML review playback. Run Silero VAD per channel, record `audio_channel` (`0`/`1`) and mapped speaker label on each utterance, and have both ASR backends slice the corresponding channel WAV.
+- **Pilot mode (`--pilot-seconds 300`):** Always run the pilot in a **separate workspace** (e.g., `~/dad-interview-pilot`) so pilot `utt_id`s and `block_000_final.md` can never mix with the full recording run.
 
 #### 5.2.2 Silero VAD Segmentation
-Run Silero VAD on `audio/master_16k.wav` (CPU) to produce speech segments:
-- Parameters (configurable in `config.yaml`):
+Run Silero VAD on CPU to produce speech segments:
+- Parameters (validated at config load time in `config.yaml`):
   - `min_speech_duration_ms: 250`
   - `min_silence_duration_ms: 450` (splits cleanly on natural breath pauses)
   - `speech_pad_ms: 200` (prevents clipping word onsets/tails)
-  - `target_min_utterance_s: 8.0` (merge adjacent short speech spurts separated by `< 1.2 s` silence so Whisper has enough acoustic context)
-  - `max_utterance_s: 28.0` (hard ceiling strictly below Edda's 30 s window)
-- **Fallback for uninterrupted monologues > 28 s:** If a continuous speech segment exceeds `28.0 s`, locate the lowest-energy RMS frame in the `[18 s, 27 s]` window and split there, marking `forced_split: true` in metadata so downstream review knows to watch that seam.
+  - `target_min_utterance_s: 8.0` (`>= 0.0` and `<= max_utterance_s`)
+  - `max_utterance_s: 28.0` (validated in `[0.2, 28.0]`: `>= 200 ms` RMS analysis frame and strictly below Whisper's 30 s window)
+- **Fallback for uninterrupted monologues > 28 s:** Locate the lowest-energy RMS frame in the `[18 s, 27 s]` window and split there, marking `forced_split: true`.
+- **Preprocess Fingerprint:** Record SHA-256 of normalized WAV(s), VAD settings, `pilot_seconds`, and stereo settings in `manifest.stages["preprocess"]["fingerprint"]`.
 
 #### 5.2.3 Output Schema (`work/vad_utterances.jsonl`)
 One JSON object per line:
@@ -225,7 +226,8 @@ One JSON object per line:
   "end_ms": 19860,
   "duration_ms": 18440,
   "gap_before_ms": 1420,
-  "forced_split": false
+  "forced_split": false,
+  "audio_channel": null
 }
 ```
 
@@ -233,164 +235,110 @@ One JSON object per line:
 
 ### 5.3 Stage 1.5 (Optional): Speaker Diarization
 
-- Enabled via `diarization.enabled: true` in `config.yaml` (recommended for any 2+ person interview).
-- Runs `pyannote/speaker-diarization-3.1` on `audio/master_16k.wav` (with optional `num_speakers: 2` hint when known) using an isolated subprocess.
-- Assigns each VAD utterance in `work/vad_utterances.jsonl` to the speaker with maximum temporal overlap; if a VAD utterance spans a speaker turn (`overlap_ratio < 0.80`), split the utterance at the diarization turn boundary.
-- Maps raw IDs (`SPEAKER_00`, `SPEAKER_01`) to human-readable labels via `config.yaml` (e.g., `Far`, `Interviewer`), with a helper command `interview-pipe preview-speakers` that prints 3 sample timestamps per speaker so the user can assign names accurately.
-- **Note:** `pyannote/speaker-diarization-3.1` is gated on Hugging Face and requires a local `HF_TOKEN` once to download weights; after initial download, inference is 100% offline. If disabled, all utterances default to `speaker: "Far"`.
+- Enabled via `diarization.enabled: true` in `config.yaml` (requires optional `pyannote.audio>=3.3,<4.0` extra; 4.x uses a different API).
+- Runs `pyannote/speaker-diarization-3.1` on `audio/master_16k.wav` and records `manifest.stages["diarize"]["preprocess_fingerprint"]` so stale diarization output is rejected after re-preprocessing.
+- Aligns speaker turns to each VAD utterance: if a VAD utterance spans a speaker turn (`overlap_ratio < 0.80`), **partition the entire original `[start_ms, end_ms]` span contiguously** (filling leading/trailing/interior gaps via midpoint splits and absorbing `< 250 ms` slivers into neighbors) so zero VAD audio is dropped.
+- Maps raw IDs (`SPEAKER_00`, `SPEAKER_01`) to human-readable labels via `config.yaml` (`preview-speakers` shows representative timestamps).
+- **Input Selection Rule for Stage 2:** When `diarization.enabled: true` and `stereo_speaker_split: false`, Stage 2 requires `work/diarized_utterances.jsonl` matching the current `preprocess_fingerprint`. When diarization is disabled or stereo split is enabled, Stage 2 always reads `work/vad_utterances.jsonl`.
 
 ---
 
 ### 5.4 Stage 2: Local Danish ASR
 
 #### 5.4.1 Primary ASR: `danish-foundation-models/edda-v0.2-duo`
-Do **not** rely on `pipeline(..., return_timestamps=True)` or pass >30 s audio. Load the model directly:
+Do **not** rely on `pipeline(..., return_timestamps=True)` or pass >30 s audio. Load both model and processor from a **pinned 40-char commit SHA** (`asr.primary.revision`, or a vetted local directory with `local_files_only: true`) because `trust_remote_code=True` executes repository Python code:
 ```python
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
-import soundfile as sf
 import torch
 
-repo = "danish-foundation-models/edda-v0.2-duo"
+model_ref = "danish-foundation-models/edda-v0.2-duo"
+rev = "6fc9516433a9e8b28910419063e7f352d56aa2ad"
+processor = AutoProcessor.from_pretrained(model_ref, revision=rev, local_files_only=False)
 model = AutoModelForSpeechSeq2Seq.from_pretrained(
-    repo, trust_remote_code=True, dtype=torch.float16
+    model_ref, revision=rev, trust_remote_code=True, torch_dtype=torch.float16, local_files_only=False
 ).to("cuda")
-processor = AutoProcessor.from_pretrained(repo)
 ```
-For each utterance in `work/diarized_utterances.jsonl` (skipping `utt_id`s already written in `asr/edda_utterances.jsonl`):
-1. Slice the exact sample range `[start_sample:end_sample]` directly from `audio/master_16k.wav` using `soundfile.read(..., start=..., frames=..., dtype="float32")` (avoids writing thousands of tiny temporary WAV files).
-2. **Previous-text context conditioning (`prompt`):**
-   - `edda-v0.2` components were explicitly trained with Whisper's `<|startofprev|>` slot on the same speaker's preceding utterance.
-   - Pass the previous utterance's transcript as context **only when** `same_speaker == True` AND `gap_before_ms <= 3000` AND the previous utterance did not trigger a repetition warning. Reset prompt on speaker change or long pause to prevent error cascades.
-   - *(Implementation verification note: inspect `modeling_edda_duo.py`'s `transcribe()` signature at setup time; if `prompt=` is exposed on `pipeline` or `transcribe()`, use it directly, otherwise fall back cleanly to unprompted `model.transcribe([audio], processor)`.)*
-3. **Repetition-loop detector:** Inspect decoded text for 3+ consecutive repeated n-grams (3–8 words). If detected (the known 0.2–0.3% Whisper silence-loop failure mode), retry once with empty prompt and slightly trimmed leading/trailing silence; if still flagged, record `asr_warning: "repetition_detected"`.
-4. Append one JSON line atomically (flush + fsync) to `asr/edda_utterances.jsonl`:
-   ```json
-   {
-     "utt_id": "utt_00001",
-     "start_ms": 1420,
-     "end_ms": 19860,
-     "speaker": "Far",
-     "text": "Jamen jeg er født i...",
-     "model": "danish-foundation-models/edda-v0.2-duo",
-     "warnings": []
-   }
-   ```
+Before loading Edda for pending utterances, run the GPU preflight (`ensure_asr_gpu_ready`: unload Ollama + verify free VRAM). Runs that reuse 100% cached transcripts skip model loading and GPU checks.
+
+For each utterance:
+1. Slice `[start_sample:end_sample]` directly from the utterance's source channel WAV (`master_ch{c}_16k.wav` in stereo mode, else `master_16k.wav`) for both initial decoding and repetition retries.
+2. **Fingerprint-Validated Resumption:** Compute `asr_fingerprint` from channel WAV SHA-256, `audio_channel`, `start_ms`, `end_ms`, `speaker`, `model`, `revision`, `dtype`, `language`, and effective `prev_prompt`. Recover cleanly from a single torn trailing JSONL row (raising on mid-file corruption), and rewrite `asr/edda_utterances.jsonl` whenever upstream audio/bounds/settings/prompts invalidate cached entries.
+3. **Previous-text context conditioning (`prompt`):** Pass previous utterance text only when `same_speaker == True`, `gap_before_ms <= 3000`, and no `repetition_detected` warning occurred.
+4. **Repetition-loop detector:** On 3+ consecutive repeated n-grams (3–8 words), retry once with empty prompt and trimmed silence edges; record `repetition_detected` if it persists.
+5. Persist `model`, `model_revision`, and `asr_fingerprint` on each completed utterance row in `asr/edda_utterances.jsonl`.
 
 #### 5.4.2 Optional Secondary ASR: `KlangAI/pianissimo-da` (Dual-Reference Mode)
 Because `Pianissimo-da` uses a completely different architecture (600M FastConformer-TDT trained on ~70,000 h Danish, vs. Edda's Whisper Seq2Seq ensemble), combining them provides strong cross-architecture error detection.
 
-Supported backends (configured via `asr.secondary.backend`):
-1. **`gguf` (Recommended — zero Python ML conflicts):** Runs `transcribe-cli` from `transcribe.cpp` with `KlangAI/pianissimo-da-gguf` (`pianissimo-da-Q8_0.gguf`, 740 MB).
-2. **`onnx` (Lightest Python option, CPU):** Uses `onnx-asr` with `KlangAI/pianissimo-da-onnx` (`int8`, 684 MB).
-3. **`nemo` (GPU + Custom Vocabulary Phrase Boosting):** Uses `nemo_toolkit[asr]` in a separate `.venv-nemo` venv, automatically injecting canonical terms from `prompts/glossary.yaml` into NeMo's `boosting_tree.key_phrases_list`!
+Supported backends (`asr.secondary.backend`), all slicing each utterance's source channel WAV:
+1. **`gguf`:** `transcribe-cli` from `transcribe.cpp` with `pianissimo-da-Q8_0.gguf` (740 MB).
+2. **`onnx`:** `onnx-asr` with `KlangAI/pianissimo-da-onnx` (`int8`, 684 MB, CPU).
+3. **`nemo`:** `nemo_toolkit[asr]` (separate venv) injecting canonical terms from `prompts/glossary.yaml` into `boosting_tree.key_phrases_list`.
 
 **Disagreement Alignment (`asr/merged_utterances.jsonl`):**
-- Transcribe the same VAD utterances with `pianissimo-da`.
-- Compute normalized token-level similarity (`difflib.SequenceMatcher` ratio or WER proxy) between `edda` and `pianissimo` for each utterance.
-- Store `secondary_text` and `agreement_score` (`0.0–1.0`). Only utterances with `agreement_score < 0.85` (configurable) are annotated with the secondary hypothesis when passed to Stage 3, keeping the LLM prompt concise and high-signal.
+- Always refreshed from current `edda_utterances.jsonl` (linking `edda_sha256` in `manifest.stages["asr_merged"]`); when secondary ASR is disabled, secondary fields remain `null` and no stale dual hypotheses leak through.
+- When enabled, stamps actual `secondary_model`, `secondary_backend`, `secondary_text`, and `agreement_score` (`0.0–1.0`). Only utterances with `agreement_score < 0.85` are annotated with `[ALT: ...]` in Stage 3.
 
 ---
 
 ### 5.5 Stage 2.5: Pause-Aware Semantic Block Assembly
 
-Group consecutive utterances from `asr/merged_utterances.jsonl` into LLM editing blocks (`blocks/block_NNN.json`):
-- **Target size:** `450–650 words` (~3–4 minutes of natural Danish speech), hard cap `750 words`.
-- **Break selection:** Once a block reaches `>= 450 words`, scan forward up to `750 words` and split at the utterance with the highest split score:
-  1. Longest silence gap (`gap_before_ms >= 1500 ms`), especially combined with a speaker change (e.g., new question from Interviewer).
-  2. Utterance ending in sentence-terminal punctuation (`.`, `?`, `!`).
-- **Context bridge:** Store the last 2–3 utterances of `block_{N-1}` as `prev_context_raw` (and at runtime in Stage 3, prefer the last 2–3 sentences of `polished/block_{N-1}.md` as read-only context).
+Group consecutive utterances into LLM editing blocks (`blocks/block_NNN.json`):
+- **Source selection:** Reads `asr/merged_utterances.jsonl` when its `edda_sha256` matches current `asr/edda_utterances.jsonl`; otherwise reads `asr/edda_utterances.jsonl`.
+- **Target size:** `450–650 words` (~3–4 minutes), hard cap `750 words`, split at longest silence pauses + speaker changes + terminal punctuation.
+- **Content Identity & Rebuild Guard:** Compute deterministic `content_hash` per block and store `block_count`, `block_ids`, and `block_hashes` in `manifest.stages["blocks"]`. Rebuilding blocks with changed hashes after review/approval has begun fails unless `--force-rebuild` is explicitly passed (and never deletes human-edited `review/*_final.md`, while clearing invalidated approvals).
 
 ---
 
 ### 5.6 Stage 3: Local LLM Polishing (`munin-qwen3.5-9B`) & QA Guardrails
 
-#### 5.6.1 Unified OpenAI-Compatible API Client
-Both Ollama (`http://localhost:11434/v1/chat/completions`) and `llama-server` (`http://localhost:8080/v1/chat/completions`) expose the OpenAI Chat Completions schema. `polish.py` targets `/v1/chat/completions` exclusively, eliminating backend-specific response parsing bugs.
+#### 5.6.1 Loopback-Only Local LLM Client
+- **`llama-server` (Recommended):** Loopback OpenAI-compatible `http://127.0.0.1:8080/v1/chat/completions` with `chat_template_kwargs: {"enable_thinking": false}`, `--ctx-size 16384`, `--reasoning-budget 0`.
+- **Ollama (`is_ollama: true`):** Uses Ollama's native loopback endpoint `http://127.0.0.1:11434/api/chat` so `options.num_ctx: 16384` and `think: false` actually take effect per request (Ollama's `/v1/chat/completions` ignores `options.num_ctx`).
+- **Transport Safety:** Loopback-only validation (`localhost` / `127.0.0.1` / `::1`, no embedded credentials), proxy bypass (`ProxyHandler({})`), and redirect rejection.
+- **Truncation Rejection:** Reject HTTP 200 responses with `finish_reason: "length"` (OpenAI-compat) or `done_reason: "length"` (Ollama) before saving so incomplete blocks can never silently pass QA.
+- **Defensive sanitization:** Strip any leaked `<think>...</think>` block and set `thinking_leaked: true`.
 
-Required request settings:
-- `temperature: 0.15` (configurable `0.15–0.25`)
-- `top_p: 0.9`
-- `max_tokens: 4096` (covers a 750-word Danish block with generous margin)
-- **Context length & thinking suppression:**
-  - When targeting `llama-server`: pass `chat_template_kwargs: {"enable_thinking": false}` (alongside `--ctx-size 16384 --reasoning-budget 0` at server startup).
-  - When targeting Ollama: pass Ollama options via a Modelfile (`PARAMETER num_ctx 16384`) or native request option (`think: false`, `options.num_ctx: 16384`).
-- **Defensive sanitization:** Strip any `<think>...</think>` block if emitted despite suppression, and record `thinking_leaked: true` in `block_NNN.qa.json` so the user fixes their server flags immediately.
-- **Resilience:** `timeout=180s`, up to 3 retries with exponential backoff on connection/5xx errors, atomic write (`block_NNN.md.tmp` -> `os.replace()`).
-
-#### 5.6.2 Prompt & Glossary Architecture
-1. **`prompts/system_danish.txt`** — Preserves facts, dates, names, and personal voice while clarifying:
-   - Exact handling of speaker labels (`**Far:**`, `**Interviewer:**`, or narrator-only mode if interviewer questions are excluded/formatted as subheadings).
-   - Exact handling of timestamp anchors: retain one `<!-- MM:SS -->` HTML comment at the start of each paragraph (derived from the first utterance in that paragraph) so timestamps stay invisible in rendered Markdown but clickable in review!
-   - Explicit instruction on `<previous_context>`: *read for tone/pronoun continuity only; NEVER repeat or summarize it in the output*.
-   - Explicit instruction on dual-ASR hints (`[ALT: ...]`) when present: choose the variant consistent with context and glossary, or mark `[?]` if genuinely ambiguous.
-2. **`prompts/glossary.yaml`** — Structured, high-signal glossary:
-   ```yaml
-   entries:
-     - canonical: "Vester Nebel"
-       misheard_as: ["Vester Næbel", "vester nebel"]
-       category: "sted"
-       notes: "Barndomsby ved Kolding"
-     - canonical: "A/S Thomas B. Thrige"
-       misheard_as: ["Thomas B. Trige", "Trige"]
-       category: "arbejdsplads"
-   ```
-   Formatted cleanly into the system prompt so the 9B model knows both the exact spelling and common phonetic ASR confusions.
-3. **`prompts/few_shot.yaml`** — Capped at **3–8 concise before/after pairs** illustrating recurring voice/dialect habits to preserve and filler patterns to remove.
-4. **Prompt Fingerprint:** Compute `prompt_hash = sha256(system_danish.txt + glossary.yaml + few_shot.yaml + model_id)`. Store it in `polished/block_NNN.qa.json`.
+#### 5.6.2 Prompt, Effective Request Hash & Draft Hash
+- Combines `prompts/system_danish.txt`, structured `prompts/glossary.yaml`, and up to 8 `prompts/few_shot.yaml` examples into `prompt_hash`.
+- Computes `request_hash` over `prompt_hash`, `block.content_hash`, effective `prev_context`, and LLM generation settings (`model`, `temperature`, `top_p`, `num_ctx`, `max_tokens`, `disable_thinking`, `is_ollama`).
+- Records `draft_sha256` and per-block ASR provenance in `polished/block_NNN.qa.json`; normal resume skips a block only when both `.md` and `.qa.json` exist, `block_content_hash` matches, and `draft_sha256` matches the saved file.
 
 #### 5.6.3 Automated QA Guardrails (`polished/block_NNN.qa.json`)
-Every polished block is automatically checked immediately after generation:
-
 | Check | Rule / Threshold | Action on Violation |
 |---|---|---|
-| **Word-Count Ratio** | `polished_words / raw_words` expected in `[0.68, 1.15]` | Flag `possible_omission` (`< 0.68`) or `possible_hallucination` (`> 1.15`) |
-| **Year & Number Retention** | Extract 4-digit years (`18\d\d\|19\d\d\|20\d\d`) from raw ASR; check presence in polished output | Flag `dropped_year` with list of missing years |
+| **Word-Count Ratio** | `spoken_polished_words / raw_words` in `[0.68, 1.15]` (excluding HTML comments & Markdown speaker labels) | Flag `possible_omission` / `possible_hallucination` |
+| **Year & Number Retention** | 4-digit years (`18xx|19xx|20xx`) from raw ASR present in polished output | Flag `dropped_year` |
 | **Repetition Loop** | Any 5+ word n-gram repeated `>= 3` times consecutively | Flag `llm_repetition_loop`; auto-retry once with `frequency_penalty: 0.2` |
-| **Uncertainty Count** | Count `[?]` occurrences | Record `uncertainty_count` for review triage |
-| **Anchor Integrity** | Verify at least one `<!-- MM:SS -->` anchor present | Flag `missing_anchors` |
-| **Context Bleed** | Check if the first sentence duplicates the last sentence of `<previous_context>` | Flag `context_bleed` |
+| **Per-Paragraph & Bounded Anchors** | Every non-empty paragraph must contain a `<!-- MM:SS -->` anchor within `[block.start_ms, block.end_ms]` | Flag `missing_anchors` / `invalid_anchor_timestamp` |
+| **Context Bleed** | Strips timestamps and speaker labels from both `<previous_context>` tail and first polished sentence before comparing | Flag `context_bleed` |
 
-Blocks failing any check are still saved for inspection, highlighted in `interview-pipe status` and in the Stage 4 HTML review UI.
-
-#### 5.6.4 Safe Re-Polishing Policy
-- `interview-pipe polish` skips blocks where `polished/block_NNN.md` exists, is non-empty, AND has matching `prompt_hash`.
-- `interview-pipe polish --repolish-stale` regenerates only blocks whose `prompt_hash` changed **AND** that do **not** yet have a human-reviewed file in `review/block_NNN_final.md` (unless explicitly overridden with `--block NNN`).
+#### 5.6.4 Safe Re-Polishing & Seed Tracking
+- `review-pack` records each seeded copy's hash in `manifest.review_seeds[block_id]`.
+- `interview-pipe polish --repolish-stale` skips any block that is approved or whose `review/block_NNN_final.md` differs from its recorded `seed_sha256` (human-edited). For untouched seeded drafts whose `request_hash` changed, it regenerates the draft **and refreshes the untouched `review/block_NNN_final.md` copy** (updating `seed_sha256`).
 
 ---
 
 ### 5.7 Stage 4: Side-by-Side Review & Feedback Loop
 
-Rather than forcing `meld` to diff raw timestamped lines against Markdown paragraphs, Stage 4 provides a purpose-built local review workflow:
-
 1. **`interview-pipe review-pack`**:
-   - Initializes `review/block_NNN_final.md` from `polished/block_NNN.md` **only if it does not already exist** (never overwrites human edits).
-   - Generates a self-contained static HTML page `review/block_NNN_review.html` containing:
-     - Top QA banner (word ratio, dropped-year warnings, `[?]` count, dual-ASR disagreement count).
-     - Two-column layout: **Left = Raw ASR utterances** (with speaker tags, clickable `[MM:SS]` audio buttons, and highlighted secondary ASR diffs where present) | **Right = Polished Markdown** (with highlighted `[?]` tokens and clickable `<!-- MM:SS -->` audio buttons).
-     - Embedded HTML5 `<audio>` player pointing to `../audio/master_16k.wav` — clicking any timestamp seeks directly to `t - 1.5 s` and plays immediately!
-   - Optional secondary diff helper: writes a paragraph-normalized, timestamp-stripped `work/block_NNN_raw_clean.txt` if the user still wants to compare in `meld` or VS Code.
-2. **Feedback Loop Protocol:**
-   - Review blocks in order (`block_000`, `block_001`, ...), editing `review/block_NNN_final.md` in VS Code / any Markdown editor while using `block_NNN_review.html` for audio spot-checks.
-   - After every 2–3 reviewed blocks:
-     - Add misheard names/places/employers + their ASR mishearings to `prompts/glossary.yaml`.
-     - Add recurring voice/grammar preferences (max 8 total) to `prompts/few_shot.yaml`.
-     - Run `interview-pipe polish --repolish-stale` to apply improvements to all **remaining unreviewed** blocks automatically.
-   - Mark reviewed blocks as approved (or track status in `manifest.json` via `interview-pipe approve block_000`).
+   - Verifies `polished/block_NNN.qa.json`'s `block_content_hash` matches `blocks/block_NNN.json`.
+   - Seeds missing `review/block_NNN_final.md` (recording `seed_sha256`) and refreshes untouched seeds if the draft changed; never overwrites human edits or approvals.
+   - Generates an offline static HTML page `review/block_NNN_review.html` with a strict **Content-Security-Policy** (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src 'self';`), escaped text, validated seekable `<audio>` jump links (`t - 1.5 s`), and out-of-range timestamps rendered as non-clickable warning badges.
+2. **Feedback Loop:** Edit `review/block_NNN_final.md`, refine `glossary.yaml` / `few_shot.yaml`, run `interview-pipe polish --repolish-stale` to update unedited remaining drafts, and explicitly run `interview-pipe approve <block_id>` (or `--all`) when finished.
 
 ---
 
 ### 5.8 Stage 5: Validation & Final Export
 
-Command: `interview-pipe export [--allow-unresolved] [--format md,docx]`
+Command: `interview-pipe export [--allow-unresolved] [--docx]`
 
-1. **Completeness Check:** Verify every block `000..N` from `blocks/` has a corresponding non-empty `review/block_NNN_final.md`. Abort with missing-block list if any gap exists.
-2. **Unresolved Marker Check:** Scan all `review/block_*_final.md` for `[?]`. List exact block + line numbers + nearest `<!-- MM:SS -->` timestamp. Abort unless `--allow-unresolved` is explicitly passed.
-3. **Clean Assembly:**
-   - Normalize line endings (`\n`), ensure exactly one blank line (`\n\n`) between blocks so paragraphs never fuse.
-   - Produce two outputs:
-     - `exports/livshistorie_samlet.md`: Strips `<!-- MM:SS -->` HTML comments for clean reading/printing.
-     - `exports/livshistorie_arkiv.md`: Keeps `[MM:SS]` timestamps and full provenance header (recording date, source SHA-256, model versions).
-   - Optional `pandoc` pass to generate `.docx` or `.pdf` for sharing with family.
+1. **Contiguous Completeness Check:** Verify the full expected sequence `block_000 .. block_{block_count-1}` from `manifest.stages["blocks"]` (catching missing middle **and** trailing blocks), verifying each block JSON's `content_hash` and non-empty `review/block_NNN_final.md`.
+2. **Explicit Approval Check:** Require `manifest.approved_blocks[block_id] == block.content_hash` for every block. `--allow-unresolved` waives **only** `[?]` markers, never missing blocks or approvals.
+3. **Unresolved Marker Check:** Scan all `review/block_*_final.md` for `[?]` with block, line, and nearest timestamp.
+4. **Provenance & Clean Assembly:**
+   - Produce `exports/livshistorie_samlet.md` (strips `<!-- MM:SS -->` comments) and optional `.docx` via `pandoc`.
+   - Produce `exports/livshistorie_arkiv.md` with **YAML-serialized** front matter (`yaml.safe_dump`) containing actual per-block ASR/LLM model provenance captured at generation time (never mutable current config).
 
 ---
 

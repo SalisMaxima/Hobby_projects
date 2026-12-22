@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
 
-from .config import load_manifest, save_manifest
+from .config import update_manifest
 from .models import AudioConfig, PipelineConfig, Utterance, VadConfig
-from .utils import write_jsonl_atomic
+from .preflight import verify_source_audio
+from .utils import sha256_file, sha256_text, write_jsonl_atomic
 
 SAMPLE_RATE = 16000
 
@@ -56,16 +59,12 @@ def normalize_audio(
     cfg: PipelineConfig,
     pilot_seconds: int | None = None,
 ) -> list[Path]:
-    """Normalize source audio to 16 kHz mono WAV(s).
+    """Verify source SHA-256 first, then normalize source audio to 16 kHz mono WAV(s).
 
     When audio.stereo_speaker_split is True, writes master_ch0_16k.wav and master_ch1_16k.wav
-    in addition to a mixed master_16k.wav (for the HTML review player).
+    in addition to a mixed master_16k.wav (for timeline-aligned HTML review playback).
     """
-    source = Path(cfg.audio.source_file)
-    if not source.is_absolute():
-        source = workspace / source
-    if not source.exists():
-        raise FileNotFoundError(f"Source audio not found: {source}")
+    source, _ = verify_source_audio(workspace, cfg)
 
     out_dir = workspace / "audio"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -133,6 +132,7 @@ def merge_and_cap_segments(
     sample_rate: int,
     vad_cfg: VadConfig,
     speaker: str | None = None,
+    audio_channel: int | None = None,
     id_prefix: str = "utt",
 ) -> list[Utterance]:
     """Merge short adjacent speech segments and hard-cap every utterance <= max_utterance_s.
@@ -143,28 +143,29 @@ def merge_and_cap_segments(
     if not raw_segments:
         return []
 
-    max_ms = int(round(vad_cfg.max_utterance_s * 1000))
+    max_ms = max(200, int(round(vad_cfg.max_utterance_s * 1000)))
     target_min_ms = int(round(vad_cfg.target_min_utterance_s * 1000))
     merge_gap_ms = vad_cfg.merge_gap_ms
 
-    # Sort and sanitize
     cleaned = sorted((max(0, s), max(0, e)) for s, e in raw_segments if e > s)
     if not cleaned:
         return []
 
-    # Step 1: Merge short adjacent segments separated by small silence gaps
     merged: list[tuple[int, int]] = [cleaned[0]]
     for start_ms, end_ms in cleaned[1:]:
         prev_s, prev_e = merged[-1]
         gap = start_ms - prev_e
         combined_dur = end_ms - prev_s
         prev_dur = prev_e - prev_s
-        if gap <= merge_gap_ms and combined_dur <= max_ms and (prev_dur < target_min_ms or (end_ms - start_ms) < target_min_ms):
+        if (
+            gap <= merge_gap_ms
+            and combined_dur <= max_ms
+            and (prev_dur < target_min_ms or (end_ms - start_ms) < target_min_ms)
+        ):
             merged[-1] = (prev_s, end_ms)
         else:
             merged.append((start_ms, end_ms))
 
-    # Step 2: Enforce hard cap <= max_ms using lowest-RMS split
     capped: list[tuple[int, int, bool]] = []
     for seg_s, seg_e in merged:
         cur_s = seg_s
@@ -186,7 +187,6 @@ def merge_and_cap_segments(
         if seg_e > cur_s:
             capped.append((cur_s, seg_e, was_forced))
 
-    # Step 3: Materialize Utterance objects
     utterances: list[Utterance] = []
     prev_end = 0
     for idx, (s, e, forced) in enumerate(capped, start=1):
@@ -199,6 +199,7 @@ def merge_and_cap_segments(
                 duration_ms=e - s,
                 gap_before_ms=max(0, gap_before),
                 forced_split=forced,
+                audio_channel=audio_channel,
                 speaker=speaker,
             )
         )
@@ -211,6 +212,7 @@ def run_silero_vad(
     wav_path: Path,
     vad_cfg: VadConfig,
     speaker: str | None = None,
+    audio_channel: int | None = None,
 ) -> list[Utterance]:
     """Run Silero VAD on CPU against a 16 kHz mono WAV file."""
     try:
@@ -251,7 +253,25 @@ def run_silero_vad(
         sample_rate=SAMPLE_RATE,
         vad_cfg=vad_cfg,
         speaker=speaker,
+        audio_channel=audio_channel,
     )
+
+
+def compute_preprocess_fingerprint(
+    wav_hashes: dict[str, str],
+    cfg: PipelineConfig,
+    pilot_seconds: int | None,
+) -> str:
+    """Compute a deterministic fingerprint representing the normalized audio and VAD settings."""
+    payload = {
+        "wav_hashes": wav_hashes,
+        "vad": cfg.vad.model_dump(),
+        "pilot_seconds": pilot_seconds,
+        "stereo_speaker_split": cfg.audio.stereo_speaker_split,
+        "left_channel_speaker": cfg.audio.left_channel_speaker,
+        "right_channel_speaker": cfg.audio.right_channel_speaker,
+    }
+    return sha256_text(json.dumps(payload, sort_keys=True))
 
 
 def run_preprocess(
@@ -259,21 +279,24 @@ def run_preprocess(
     cfg: PipelineConfig,
     pilot_seconds: int | None = None,
 ) -> list[Utterance]:
-    """Normalize source audio and produce work/vad_utterances.jsonl."""
-    normalize_audio(workspace, cfg, pilot_seconds=pilot_seconds)
+    """Verify source, normalize audio, run Silero VAD, and record preprocess fingerprint."""
+    norm_paths = normalize_audio(workspace, cfg, pilot_seconds=pilot_seconds)
+    wav_hashes = {p.name: sha256_file(p) for p in norm_paths}
 
     if cfg.audio.stereo_speaker_split:
         left_utts = run_silero_vad(
             workspace / "audio" / "master_ch0_16k.wav",
             cfg.vad,
             speaker=cfg.audio.left_channel_speaker,
+            audio_channel=0,
         )
         right_utts = run_silero_vad(
             workspace / "audio" / "master_ch1_16k.wav",
             cfg.vad,
             speaker=cfg.audio.right_channel_speaker,
+            audio_channel=1,
         )
-        combined = sorted(left_utts + right_utts, key=lambda u: (u.start_ms, u.end_ms))
+        combined = sorted(left_utts + right_utts, key=lambda u: (u.start_ms, u.end_ms, u.audio_channel or 0))
         utterances: list[Utterance] = []
         prev_end = 0
         for idx, u in enumerate(combined, start=1):
@@ -290,11 +313,16 @@ def run_preprocess(
     out_path = workspace / "work" / "vad_utterances.jsonl"
     write_jsonl_atomic(out_path, [u.model_dump() for u in utterances])
 
-    manifest = load_manifest(workspace)
-    manifest.stages["preprocess"] = {
-        "utterance_count": len(utterances),
-        "pilot_seconds": pilot_seconds,
-        "stereo_speaker_split": cfg.audio.stereo_speaker_split,
-    }
-    save_manifest(workspace, manifest)
+    fingerprint = compute_preprocess_fingerprint(wav_hashes, cfg, pilot_seconds)
+
+    def _record(m: Any) -> None:
+        m.stages["preprocess"] = {
+            "fingerprint": fingerprint,
+            "wav_hashes": wav_hashes,
+            "utterance_count": len(utterances),
+            "pilot_seconds": pilot_seconds,
+            "stereo_speaker_split": cfg.audio.stereo_speaker_split,
+        }
+
+    update_manifest(workspace, _record)
     return utterances

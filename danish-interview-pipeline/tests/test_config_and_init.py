@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
-from interview_pipe.config import init_workspace, load_config, load_manifest
+from interview_pipe.config import init_workspace, load_config, load_manifest, update_manifest
+from interview_pipe.models import LlmConfig, PrimaryAsrConfig, VadConfig
+from interview_pipe.net import _NoRedirectHandler, build_local_opener, validate_loopback_url
 from interview_pipe.preflight import PreflightError, run_preflight, verify_source_audio
+from interview_pipe.utils import atomic_write_text
 
 
 def test_init_workspace_scaffolds_and_preserves_existing(tmp_path: Path) -> None:
@@ -22,12 +29,14 @@ def test_init_workspace_scaffolds_and_preserves_existing(tmp_path: Path) -> None
     assert "review/" in gitignore
     assert "prompts/glossary.yaml" in gitignore
 
+    prompt_txt = (ws / "prompts" / "system_danish.txt").read_text(encoding="utf-8")
+    assert "10. Returnér KUN" in prompt_txt
+
     cfg = load_config(ws)
     assert cfg.project.language == "da"
     assert cfg.vad.max_utterance_s == 28.0
     assert cfg.llm.num_ctx == 16384
 
-    # Modify glossary and re-run init -> must NOT overwrite
     glossary = ws / "prompts" / "glossary.yaml"
     glossary.write_text("entries:\n  - canonical: 'Søren'\n", encoding="utf-8")
     created_again = init_workspace(ws)
@@ -42,31 +51,23 @@ def test_verify_source_audio_records_and_detects_tampering(tmp_path: Path) -> No
     audio_file.write_bytes(b"fake-audio-v1")
 
     _, digest = verify_source_audio(tmp_path, cfg)
-    manifest = load_manifest(tmp_path)
-    assert manifest.source_sha256 == digest
+    assert load_manifest(tmp_path).source_sha256 == digest
+    assert verify_source_audio(tmp_path, cfg)[1] == digest
 
-    # Same file passes
-    _, digest2 = verify_source_audio(tmp_path, cfg)
-    assert digest2 == digest
-
-    # Mutated source raises PreflightError
     audio_file.write_bytes(b"fake-audio-v2")
     with pytest.raises(PreflightError, match="SHA-256 mismatch"):
         verify_source_audio(tmp_path, cfg)
 
 
-def test_preflight_asr_unloads_ollama_when_vram_low(tmp_path: Path) -> None:
+def test_preflight_asr_always_checks_ollama_even_when_vram_high(tmp_path: Path) -> None:
     init_workspace(tmp_path)
     cfg = load_config(tmp_path)
     (tmp_path / cfg.audio.source_file).write_bytes(b"fake-audio")
 
-    gpu_calls = [
-        [{"name": "NVIDIA GeForce RTX 3080", "total_mib": 12288, "free_mib": 2500}],
-        [{"name": "NVIDIA GeForce RTX 3080", "total_mib": 12288, "free_mib": 11200}],
-    ]
+    high_gpu = [{"name": "NVIDIA GeForce RTX 3080", "total_mib": 12288, "free_mib": 10500}]
     with (
         patch("interview_pipe.preflight.check_binary", return_value="/usr/bin/ffmpeg"),
-        patch("interview_pipe.preflight.query_gpu_vram_mib", side_effect=gpu_calls),
+        patch("interview_pipe.preflight.query_gpu_vram_mib", return_value=high_gpu),
         patch(
             "interview_pipe.preflight.unload_ollama_models",
             return_value=["munin-qwen3.5-9b"],
@@ -92,3 +93,78 @@ def test_preflight_asr_fails_when_vram_stays_insufficient(tmp_path: Path) -> Non
         pytest.raises(PreflightError, match="Insufficient free GPU VRAM"),
     ):
         run_preflight(tmp_path, cfg, stage="asr")
+
+
+def test_vad_and_primary_asr_config_validation() -> None:
+    for bad in (0.0, 0.1, 28.5):
+        with pytest.raises(ValidationError):
+            VadConfig(max_utterance_s=bad)
+    with pytest.raises(ValidationError):
+        VadConfig(target_min_utterance_s=20.0, max_utterance_s=15.0)
+    assert VadConfig(target_min_utterance_s=0.2, max_utterance_s=0.2).max_utterance_s == 0.2
+
+    with pytest.raises(ValidationError, match="40-character commit SHA"):
+        PrimaryAsrConfig(model="danish-foundation-models/edda-v0.2-duo", revision="main")
+    with pytest.raises(ValidationError, match="40-character commit SHA"):
+        PrimaryAsrConfig(model="danish-foundation-models/edda-v0.2-duo", revision="")
+
+    local_cfg = PrimaryAsrConfig(model="/models/edda-local", revision="local")
+    assert local_cfg.model == "/models/edda-local"
+
+
+def test_loopback_validation_and_no_redirect_opener() -> None:
+    assert validate_loopback_url("http://127.0.0.1:8080/v1")
+    assert validate_loopback_url("http://localhost:11434")
+    assert validate_loopback_url("http://[::1]:8080/v1")
+
+    for bad_url in (
+        "https://api.example.com/v1",
+        "http://192.168.1.50:8080/v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            validate_loopback_url(bad_url)
+        with pytest.raises(ValidationError):
+            LlmConfig(base_url=bad_url)
+
+    handler = _NoRedirectHandler()
+    req = urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions")
+    with pytest.raises(urllib.error.HTTPError, match="Redirects are disabled"):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/steal")
+
+    opener = build_local_opener()
+    # Passing ProxyHandler({}) removes the default env-reading ProxyHandler in urllib.request
+    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in opener.handlers)
+    assert any(isinstance(h, _NoRedirectHandler) for h in opener.handlers)
+
+
+def test_concurrent_atomic_writes_and_locked_manifest_updates(tmp_path: Path) -> None:
+    init_workspace(tmp_path)
+    target = tmp_path / "work" / "shared.txt"
+    errors: list[Exception] = []
+
+    def _writer(i: int) -> None:
+        try:
+            for j in range(15):
+                atomic_write_text(target, f"writer-{i}-iter-{j}\n")
+        except Exception as exc:
+            errors.append(exc)
+
+    def _manifest_worker(i: int) -> None:
+        try:
+            update_manifest(tmp_path, lambda m: m.approved_blocks.__setitem__(f"block_{i:03d}", f"h{i}"))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(4)]
+    threads += [threading.Thread(target=_manifest_worker, args=(i,)) for i in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert target.exists()
+    manifest = load_manifest(tmp_path)
+    assert len(manifest.approved_blocks) == 10

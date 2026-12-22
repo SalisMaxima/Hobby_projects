@@ -1,8 +1,9 @@
-"""Primary Danish ASR stage using danish-foundation-models/edda-v0.2-duo."""
+"""Primary Danish ASR stage using pinned danish-foundation-models/edda-v0.2-duo."""
 
 from __future__ import annotations
 
 import inspect
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -11,11 +12,26 @@ import numpy as np
 import soundfile as sf
 
 from .audio import SAMPLE_RATE
-from .config import load_manifest, save_manifest
-from .models import PipelineConfig, Utterance
-from .utils import append_jsonl, detect_repetition_loop, read_jsonl
+from .config import load_manifest, update_manifest
+from .models import PipelineConfig, Utterance, is_local_model_path
+from .preflight import ensure_asr_gpu_ready
+from .utils import (
+    append_jsonl,
+    detect_repetition_loop,
+    read_jsonl_resumable,
+    sha256_file,
+    sha256_text,
+    write_jsonl_atomic,
+)
 
 TranscriberFn = Callable[[np.ndarray, str | None], str]
+
+
+def resolve_utterance_wav(workspace: Path, utt: Utterance) -> Path:
+    """Return the per-channel WAV for stereo utterances or the mono master WAV otherwise."""
+    if utt.audio_channel is not None:
+        return workspace / "audio" / f"master_ch{utt.audio_channel}_16k.wav"
+    return workspace / "audio" / "master_16k.wav"
 
 
 def should_use_prev_prompt(
@@ -35,13 +51,69 @@ def should_use_prev_prompt(
     return "repetition_detected" not in prev_utt.warnings
 
 
+def _compute_asr_fingerprint(
+    curr: Utterance,
+    wav_sha256: str,
+    cfg: PipelineConfig,
+    prev_prompt: str | None,
+) -> str:
+    payload = {
+        "wav_sha256": wav_sha256,
+        "audio_channel": curr.audio_channel,
+        "start_ms": curr.start_ms,
+        "end_ms": curr.end_ms,
+        "speaker": curr.speaker,
+        "model": cfg.asr.primary.model,
+        "revision": cfg.asr.primary.revision if not is_local_model_path(cfg.asr.primary.model) else "local",
+        "dtype": cfg.asr.primary.dtype,
+        "language": cfg.project.language,
+        "use_prev_prompt": cfg.asr.primary.use_prev_prompt,
+        "max_prompt_gap_ms": cfg.asr.primary.max_prompt_gap_ms,
+        "prev_prompt": prev_prompt or "",
+    }
+    return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def _select_input_utterances(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
+    """Select the authoritative utterance list for the current configuration and preprocess run."""
+    manifest = load_manifest(workspace)
+    preprocess_fp = manifest.stages.get("preprocess", {}).get("fingerprint", "")
+
+    if cfg.diarization.enabled and not cfg.audio.stereo_speaker_split:
+        diar_path = workspace / "work" / "diarized_utterances.jsonl"
+        diar_fp = manifest.stages.get("diarize", {}).get("preprocess_fingerprint", "")
+        if not diar_path.exists():
+            raise RuntimeError(
+                f"Diarization is enabled but {diar_path} is missing. "
+                "Run `interview-pipe diarize` (or set diarization.enabled: false in config.yaml)."
+            )
+        if preprocess_fp and diar_fp != preprocess_fp:
+            raise RuntimeError(
+                "Diarization output is stale relative to the latest preprocessing run. "
+                "Re-run `interview-pipe diarize` (or set diarization.enabled: false in config.yaml)."
+            )
+        return [Utterance.model_validate(r) for r in read_jsonl_resumable(diar_path)[0]]
+
+    # Diarization disabled or stereo split already assigned speakers -> always read VAD output
+    vad_path = workspace / "work" / "vad_utterances.jsonl"
+    if not vad_path.exists():
+        raise FileNotFoundError(
+            f"Missing {vad_path}. Run `interview-pipe preprocess` first."
+        )
+    raw_utts = [Utterance.model_validate(r) for r in read_jsonl_resumable(vad_path)[0]]
+    return [
+        u.model_copy(update={"speaker": u.speaker or cfg.audio.default_speaker})
+        for u in raw_utts
+    ]
+
+
 def _slice_audio(
-    master_wav: Path,
+    wav_path: Path,
     start_ms: int,
     end_ms: int,
     trim_ms: int = 0,
 ) -> np.ndarray:
-    """Read an exact [start_ms, end_ms] slice directly from master_16k.wav."""
+    """Read an exact [start_ms, end_ms] slice directly from a 16 kHz mono WAV."""
     eff_start_ms = start_ms + trim_ms
     eff_end_ms = end_ms - trim_ms
     if eff_end_ms <= eff_start_ms:
@@ -51,21 +123,21 @@ def _slice_audio(
     end_frame = max(start_frame + 1, int(round(eff_end_ms * SAMPLE_RATE / 1000)))
     frames = end_frame - start_frame
     audio, sr = sf.read(
-        master_wav,
+        wav_path,
         start=start_frame,
         frames=frames,
         dtype="float32",
         always_2d=False,
     )
     if sr != SAMPLE_RATE:
-        raise ValueError(f"Expected {SAMPLE_RATE} Hz master WAV, got {sr} Hz")
+        raise ValueError(f"Expected {SAMPLE_RATE} Hz WAV, got {sr} Hz: {wav_path}")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
     return np.ascontiguousarray(audio, dtype=np.float32)
 
 
 def _load_edda_transcriber(cfg: PipelineConfig) -> tuple[TranscriberFn, Callable[[], None]]:
-    """Load edda-v0.2-duo directly via AutoModelForSpeechSeq2Seq (no pipeline chunk bug)."""
+    """Load edda-v0.2-duo from a pinned revision or local snapshot."""
     try:
         import torch
         from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
@@ -75,14 +147,20 @@ def _load_edda_transcriber(cfg: PipelineConfig) -> tuple[TranscriberFn, Callable
         ) from exc
 
     repo = cfg.asr.primary.model
+    is_local = is_local_model_path(repo)
+    load_kwargs: dict[str, Any] = {"local_files_only": cfg.asr.primary.local_files_only}
+    if not is_local:
+        load_kwargs["revision"] = cfg.asr.primary.revision
+
     dtype = getattr(torch, cfg.asr.primary.dtype, torch.float16)
     device = cfg.asr.primary.device
 
-    processor = AutoProcessor.from_pretrained(repo)
+    processor = AutoProcessor.from_pretrained(repo, **load_kwargs)
     model = AutoModelForSpeechSeq2Seq.from_pretrained(
         repo,
         trust_remote_code=True,
         torch_dtype=dtype,
+        **load_kwargs,
     ).to(device)
     model.eval()
 
@@ -120,44 +198,76 @@ def transcribe_utterances_edda(
     cfg: PipelineConfig,
     transcriber_fn: TranscriberFn | None = None,
 ) -> list[Utterance]:
-    """Transcribe VAD/diarized utterances with edda-v0.2-duo, resuming cleanly from JSONL."""
-    utt_path = workspace / "work" / "diarized_utterances.jsonl"
-    if not utt_path.exists():
-        utt_path = workspace / "work" / "vad_utterances.jsonl"
-    if not utt_path.exists():
-        raise FileNotFoundError(
-            f"No utterance file found in {workspace / 'work'}. Run `interview-pipe preprocess` first."
-        )
-
-    master_wav = workspace / "audio" / "master_16k.wav"
-    if not master_wav.exists():
-        raise FileNotFoundError(f"Missing {master_wav}. Run `interview-pipe preprocess` first.")
-
-    utterances = [Utterance.model_validate(r) for r in read_jsonl(utt_path)]
+    """Transcribe utterances with fingerprint-validated resumption and per-channel slicing."""
+    utterances = _select_input_utterances(workspace, cfg)
     out_path = workspace / "asr" / "edda_utterances.jsonl"
+
+    raw_existing, recovered_torn_tail = read_jsonl_resumable(out_path)
     existing_map: dict[str, Utterance] = {
-        u.utt_id: u for u in (Utterance.model_validate(r) for r in read_jsonl(out_path))
+        u.utt_id: u for u in (Utterance.model_validate(r) for r in raw_existing)
     }
 
-    pending = [u for u in utterances if u.utt_id not in existing_map]
+    wav_hash_cache: dict[Path, str] = {}
+
+    def _wav_info(utt: Utterance) -> tuple[Path, str]:
+        p = resolve_utterance_wav(workspace, utt)
+        if not p.exists():
+            raise FileNotFoundError(f"Missing audio file for {utt.utt_id}: {p}")
+        if p not in wav_hash_cache:
+            wav_hash_cache[p] = sha256_file(p)
+        return p, wav_hash_cache[p]
+
+    # Validate existing entries sequentially so changed prompts/bounds invalidate downstream rows
+    valid_prefix: list[Utterance] = []
+    valid_ids: set[str] = set()
+    prev_valid: Utterance | None = None
+    needs_rewrite = recovered_torn_tail
+
+    for curr in utterances:
+        _, wav_sha = _wav_info(curr)
+        prompt = (
+            prev_valid.text
+            if (
+                cfg.asr.primary.use_prev_prompt
+                and should_use_prev_prompt(prev_valid, curr, cfg.asr.primary.max_prompt_gap_ms)
+            )
+            else None
+        )
+        expected_fp = _compute_asr_fingerprint(curr, wav_sha, cfg, prompt)
+        cached = existing_map.get(curr.utt_id)
+        if cached and cached.asr_fingerprint == expected_fp:
+            valid_prefix.append(cached)
+            valid_ids.add(curr.utt_id)
+            prev_valid = cached
+        else:
+            if existing_map:
+                needs_rewrite = True
+            break
+
+    if needs_rewrite or (len(existing_map) != len(valid_ids)):
+        write_jsonl_atomic(out_path, [u.model_dump() for u in valid_prefix])
+
+    pending_utts = utterances[len(valid_prefix) :]
     cleanup_fn: Callable[[], None] | None = None
     active_fn = transcriber_fn
 
-    if pending and active_fn is None:
+    if pending_utts and active_fn is None:
+        ensure_asr_gpu_ready(cfg)
         active_fn, cleanup_fn = _load_edda_transcriber(cfg)
 
-    prev_utt: Utterance | None = None
-    results: list[Utterance] = []
-    try:
-        for curr in utterances:
-            if curr.utt_id in existing_map:
-                done = existing_map[curr.utt_id]
-                results.append(done)
-                prev_utt = done
-                continue
+    model_rev = (
+        "local"
+        if is_local_model_path(cfg.asr.primary.model)
+        else cfg.asr.primary.revision
+    )
+    results: list[Utterance] = list(valid_prefix)
+    prev_utt: Utterance | None = valid_prefix[-1] if valid_prefix else None
 
+    try:
+        for curr in pending_utts:
             assert active_fn is not None
-            audio_slice = _slice_audio(master_wav, curr.start_ms, curr.end_ms)
+            wav_path, wav_sha = _wav_info(curr)
+            audio_slice = _slice_audio(wav_path, curr.start_ms, curr.end_ms)
             prompt = (
                 prev_utt.text
                 if (
@@ -166,13 +276,14 @@ def transcribe_utterances_edda(
                 )
                 else None
             )
+            fp = _compute_asr_fingerprint(curr, wav_sha, cfg, prompt)
 
             text = active_fn(audio_slice, prompt).strip()
             warnings = list(curr.warnings)
 
             if detect_repetition_loop(text):
                 trimmed_slice = _slice_audio(
-                    master_wav,
+                    wav_path,
                     curr.start_ms,
                     curr.end_ms,
                     trim_ms=cfg.asr.primary.repetition_trim_ms,
@@ -189,22 +300,29 @@ def transcribe_utterances_edda(
                 update={
                     "text": text,
                     "model": cfg.asr.primary.model,
+                    "model_revision": model_rev,
+                    "asr_fingerprint": fp,
                     "warnings": warnings,
                 }
             )
             append_jsonl(out_path, completed.model_dump())
-            existing_map[completed.utt_id] = completed
             results.append(completed)
             prev_utt = completed
     finally:
         if cleanup_fn is not None:
             cleanup_fn()
 
-    manifest = load_manifest(workspace)
-    manifest.stages["asr_edda"] = {
-        "model": cfg.asr.primary.model,
-        "utterance_count": len(results),
-        "warnings": sum(1 for u in results if "repetition_detected" in u.warnings),
-    }
-    save_manifest(workspace, manifest)
+    edda_sha = sha256_file(out_path) if out_path.exists() else ""
+
+    def _record(m: Any) -> None:
+        m.stages["asr_edda"] = {
+            "model": cfg.asr.primary.model,
+            "revision": model_rev,
+            "edda_sha256": edda_sha,
+            "utterance_count": len(results),
+            "warnings": sum(1 for u in results if "repetition_detected" in u.warnings),
+            "recovered_torn_tail": recovered_torn_tail,
+        }
+
+    update_manifest(workspace, _record)
     return results

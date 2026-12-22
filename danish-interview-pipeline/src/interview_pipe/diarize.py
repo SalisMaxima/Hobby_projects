@@ -1,4 +1,4 @@
-"""Optional speaker diarization (pyannote/speaker-diarization-3.1) and alignment."""
+"""Optional speaker diarization (pyannote/speaker-diarization-3.1) and contiguous alignment."""
 
 from __future__ import annotations
 
@@ -7,13 +7,100 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .config import load_manifest, save_manifest
+from .config import load_manifest, update_manifest
 from .models import PipelineConfig, Utterance
 from .utils import format_timestamp_mmss, read_jsonl, write_jsonl_atomic
 
 
 def _overlap_ms(a_start: int, a_end: int, b_start: int, b_end: int) -> int:
     return max(0, min(a_end, b_end) - max(a_start, b_start))
+
+
+def _build_contiguous_subsegments(
+    utt_start: int,
+    utt_end: int,
+    overlapping: list[tuple[int, int, str]],
+    min_piece_ms: int = 250,
+) -> list[tuple[int, int, str]]:
+    """Partition [utt_start, utt_end] contiguously using diarization turns with zero dropped audio."""
+    if not overlapping:
+        return []
+
+    # Step 1: Resolve turn overlaps into non-overlapping sorted intervals (first-come wins on ties)
+    clipped = sorted(overlapping, key=lambda x: (x[0], -(x[1] - x[0])))
+    resolved: list[tuple[int, int, str]] = []
+    for s_ms, e_ms, spk in clipped:
+        s_clamped = max(utt_start, s_ms)
+        e_clamped = min(utt_end, e_ms)
+        if e_clamped <= s_clamped:
+            continue
+        if resolved and s_clamped < resolved[-1][1]:
+            s_clamped = resolved[-1][1]
+            if e_clamped <= s_clamped:
+                continue
+        resolved.append((s_clamped, e_clamped, spk))
+
+    if not resolved:
+        return []
+
+    # Step 2: Merge adjacent same-speaker intervals separated by <= 300 ms
+    merged: list[tuple[int, int, str]] = [resolved[0]]
+    for s_ms, e_ms, spk in resolved[1:]:
+        prev_s, prev_e, prev_spk = merged[-1]
+        if prev_spk == spk and s_ms - prev_e <= 300:
+            merged[-1] = (prev_s, e_ms, prev_spk)
+        else:
+            merged.append((s_ms, e_ms, spk))
+
+    # Step 3: Fill leading gap, trailing gap, and interior gaps (midpoint split)
+    first_s, first_e, first_spk = merged[0]
+    merged[0] = (utt_start, first_e, first_spk)
+
+    for i in range(len(merged) - 1):
+        ls, le, lspk = merged[i]
+        rs, re_, rspk = merged[i + 1]
+        if rs > le:
+            mid = (le + rs) // 2
+            merged[i] = (ls, mid, lspk)
+            merged[i + 1] = (mid, re_, rspk)
+
+    last_s, _, last_spk = merged[-1]
+    merged[-1] = (last_s, utt_end, last_spk)
+
+    # Step 4: Absorb any sliver < min_piece_ms into an adjacent segment instead of dropping audio
+    while len(merged) > 1:
+        short_idx = next((i for i, (s, e, _) in enumerate(merged) if (e - s) < min_piece_ms), None)
+        if short_idx is None:
+            break
+        ss, se, _ = merged[short_idx]
+        if short_idx == 0:
+            _, ne, nspk = merged[1]
+            merged[1] = (ss, ne, nspk)
+            merged.pop(0)
+        elif short_idx == len(merged) - 1:
+            ps, _, pspk = merged[-2]
+            merged[-2] = (ps, se, pspk)
+            merged.pop()
+        else:
+            ps, pe, pspk = merged[short_idx - 1]
+            ns, ne, nspk = merged[short_idx + 1]
+            # Merge into whichever neighbor is longer
+            if (pe - ps) >= (ne - ns):
+                merged[short_idx - 1] = (ps, se, pspk)
+            else:
+                merged[short_idx + 1] = (ss, ne, nspk)
+            merged.pop(short_idx)
+
+    # Step 5: Re-merge consecutive identical speakers produced by absorption
+    collapsed: list[tuple[int, int, str]] = [merged[0]]
+    for s_ms, e_ms, spk in merged[1:]:
+        prev_s, _, prev_spk = collapsed[-1]
+        if prev_spk == spk:
+            collapsed[-1] = (prev_s, e_ms, prev_spk)
+        else:
+            collapsed.append((s_ms, e_ms, spk))
+
+    return collapsed
 
 
 def assign_speakers_to_utterances(
@@ -26,7 +113,7 @@ def assign_speakers_to_utterances(
     """Align diarization speaker turns (start_ms, end_ms, speaker_id) to VAD utterances.
 
     If a VAD utterance crosses a speaker turn boundary (dominant overlap < min_overlap_ratio),
-    it is split along overlapping speaker turn boundaries.
+    the full original [start_ms, end_ms] span is partitioned contiguously with no audio dropped.
     """
     if not utterances:
         return []
@@ -38,13 +125,11 @@ def assign_speakers_to_utterances(
 
     sorted_turns = sorted(turns, key=lambda t: (t[0], t[1]))
     result: list[Utterance] = []
-    counter = 1
 
     def _label(raw_spk: str) -> str:
         return speaker_map.get(raw_spk, raw_spk)
 
     for utt in utterances:
-        dur = max(1, utt.end_ms - utt.start_ms)
         by_speaker: dict[str, int] = defaultdict(int)
         overlapping: list[tuple[int, int, str]] = []
         for ts, te, spk in sorted_turns:
@@ -55,14 +140,8 @@ def assign_speakers_to_utterances(
 
         if not by_speaker:
             result.append(
-                utt.model_copy(
-                    update={
-                        "utt_id": f"utt_{counter:05d}",
-                        "speaker": utt.speaker or default_speaker,
-                    }
-                )
+                utt.model_copy(update={"speaker": utt.speaker or default_speaker})
             )
-            counter += 1
             continue
 
         top_spk, top_ov = max(by_speaker.items(), key=lambda item: item[1])
@@ -70,46 +149,28 @@ def assign_speakers_to_utterances(
         ratio = top_ov / max(1, total_ov)
 
         if ratio >= min_overlap_ratio or len(overlapping) == 1:
-            result.append(
-                utt.model_copy(
-                    update={
-                        "utt_id": f"utt_{counter:05d}",
-                        "speaker": _label(top_spk),
-                    }
-                )
-            )
-            counter += 1
+            result.append(utt.model_copy(update={"speaker": _label(top_spk)}))
             continue
 
-        # Merge adjacent sub-segments with the same speaker inside this utterance
-        sub_segs: list[tuple[int, int, str]] = []
-        for s_ms, e_ms, spk in overlapping:
-            if sub_segs and sub_segs[-1][2] == spk and s_ms - sub_segs[-1][1] <= 300:
-                prev_s, _, _ = sub_segs[-1]
-                sub_segs[-1] = (prev_s, e_ms, spk)
-            else:
-                sub_segs.append((s_ms, e_ms, spk))
+        sub_segs = _build_contiguous_subsegments(utt.start_ms, utt.end_ms, overlapping)
+        if len(sub_segs) == 1:
+            result.append(utt.model_copy(update={"speaker": _label(sub_segs[0][2])}))
+            continue
 
-        prev_end = result[-1].end_ms if result else 0
         for s_ms, e_ms, spk in sub_segs:
-            if e_ms - s_ms < 250 and dur > 1000:
-                continue
-            gap = s_ms - prev_end if counter > 1 else s_ms
             result.append(
                 Utterance(
-                    utt_id=f"utt_{counter:05d}",
+                    utt_id="",
                     start_ms=s_ms,
                     end_ms=e_ms,
                     duration_ms=e_ms - s_ms,
-                    gap_before_ms=max(0, gap),
+                    gap_before_ms=0,
                     forced_split=True,
+                    audio_channel=utt.audio_channel,
                     speaker=_label(spk),
                 )
             )
-            prev_end = e_ms
-            counter += 1
 
-    # Recompute gap_before_ms cleanly in case any tiny slivers were skipped
     final_list: list[Utterance] = []
     prev_end = 0
     for idx, u in enumerate(result, start=1):
@@ -122,11 +183,14 @@ def assign_speakers_to_utterances(
 
 
 def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
-    """Run optional pyannote diarization and write work/diarized_utterances.jsonl."""
+    """Run optional pyannote 3.x diarization and record preprocess_fingerprint."""
     vad_path = workspace / "work" / "vad_utterances.jsonl"
     if not vad_path.exists():
         raise FileNotFoundError(f"Missing {vad_path}. Run `interview-pipe preprocess` first.")
     utterances = [Utterance.model_validate(r) for r in read_jsonl(vad_path)]
+
+    manifest = load_manifest(workspace)
+    preprocess_fp = manifest.stages.get("preprocess", {}).get("fingerprint", "")
 
     out_path = workspace / "work" / "diarized_utterances.jsonl"
     if not cfg.diarization.enabled or cfg.audio.stereo_speaker_split:
@@ -135,13 +199,16 @@ def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
             for u in utterances
         ]
         write_jsonl_atomic(out_path, [u.model_dump() for u in labeled])
-        manifest = load_manifest(workspace)
-        manifest.stages["diarize"] = {
-            "enabled": False,
-            "reason": "stereo_speaker_split" if cfg.audio.stereo_speaker_split else "disabled",
-            "utterance_count": len(labeled),
-        }
-        save_manifest(workspace, manifest)
+
+        def _record_skip(m: Any) -> None:
+            m.stages["diarize"] = {
+                "enabled": False,
+                "reason": "stereo_speaker_split" if cfg.audio.stereo_speaker_split else "disabled",
+                "preprocess_fingerprint": preprocess_fp,
+                "utterance_count": len(labeled),
+            }
+
+        update_manifest(workspace, _record_skip)
         return labeled
 
     try:
@@ -149,7 +216,7 @@ def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
         from pyannote.audio import Pipeline
     except ImportError as exc:
         raise RuntimeError(
-            "pyannote.audio is not installed. Install with: pip install -e \".[diarize]\" "
+            "pyannote.audio (<4.0) is not installed. Install with: pip install -e \".[diarize]\" "
             "or set diarization.enabled: false in config.yaml."
         ) from exc
 
@@ -181,14 +248,16 @@ def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
     )
     write_jsonl_atomic(out_path, [u.model_dump() for u in aligned])
 
-    manifest = load_manifest(workspace)
-    manifest.stages["diarize"] = {
-        "enabled": True,
-        "model": cfg.diarization.model,
-        "turns": len(turns),
-        "utterance_count": len(aligned),
-    }
-    save_manifest(workspace, manifest)
+    def _record_done(m: Any) -> None:
+        m.stages["diarize"] = {
+            "enabled": True,
+            "model": cfg.diarization.model,
+            "preprocess_fingerprint": preprocess_fp,
+            "turns": len(turns),
+            "utterance_count": len(aligned),
+        }
+
+    update_manifest(workspace, _record_done)
     return aligned
 
 
@@ -210,7 +279,6 @@ def preview_speakers(
 
     preview: dict[str, list[dict[str, Any]]] = {}
     for spk, items in sorted(grouped.items()):
-        # Pick longest clear utterances spaced through the list
         ranked = sorted(items, key=lambda u: u.duration_ms, reverse=True)
         chosen = sorted(ranked[:samples_per_speaker], key=lambda u: u.start_ms)
         preview[spk] = [

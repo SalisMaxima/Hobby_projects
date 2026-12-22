@@ -17,38 +17,46 @@ chmod +x scripts/setup_linux_mint.sh scripts/start_llama_server.sh
 source .venv-asr/bin/activate
 ```
 
-### 2. Initialize a Private Interview Workspace
-
-Keep recordings and transcripts **outside Git**:
+*(If you want Stage 1.5 speaker diarization with `pyannote/speaker-diarization-3.1`, also install the optional 3.x extra and export `HF_TOKEN` once to download the gated model:)*
 
 ```bash
-interview-pipe init ~/dad-interview
-cp /path/to/recording.mp3 ~/dad-interview/audio/original/interview.mp3
+pip install -e ".[diarize]"
+export HF_TOKEN=hf_...
 ```
 
-Edit `~/dad-interview/config.yaml` and `~/dad-interview/prompts/glossary.yaml` with real names, towns, and workplaces.
+### 2. Run the 5-Minute Pilot in a Separate Workspace
 
-### 3. Run the 5-Minute Pilot First
+Keep recordings and transcripts **outside Git**, and always run the 5-minute pilot in its **own** workspace so pilot artifacts never collide with the full run:
 
 ```bash
-cd ~/dad-interview
+interview-pipe init ~/dad-interview-pilot
+cp /path/to/recording.mp3 ~/dad-interview-pilot/audio/original/interview.mp3
+```
 
-# Stage 0 + 1: Check ffmpeg/GPU/SHA-256, normalize audio, run Silero VAD (<= 28 s utterances)
+Edit `~/dad-interview-pilot/config.yaml` and `~/dad-interview-pilot/prompts/glossary.yaml` with real names, towns, and workplaces. (If you skipped installing `.[diarize]`, set `diarization.enabled: false` in `config.yaml`.)
+
+```bash
+cd ~/dad-interview-pilot
+
+# Stage 0 + 1: Check ffmpeg/GPU/SHA-256, unload Ollama, normalize audio, run Silero VAD (<= 28 s)
 interview-pipe preflight --stage asr
 interview-pipe preprocess --pilot-seconds 300
 
-# Stage 1.5 (optional): Speaker diarization (requires HF_TOKEN once for pyannote 3.1)
-# Or set diarization.enabled: false in config.yaml for single-speaker / quick tests
+# Stage 1.5 (optional – skip if diarization.enabled: false or stereo_speaker_split: true)
 interview-pipe diarize
 interview-pipe preview-speakers
 
-# Stage 2: Transcribe with edda-v0.2-duo (optional: --dual for pianissimo-da cross-check)
+# Stage 2: Transcribe with pinned edda-v0.2-duo (optional: --dual for pianissimo-da cross-check)
 interview-pipe transcribe
 ```
 
-The `transcribe` process exits cleanly after finishing so PyTorch releases all GPU VRAM before Stage 3.
+For the full recording, initialize a fresh workspace (`interview-pipe init ~/dad-interview`) and run `preprocess` without `--pilot-seconds`.
 
-### 4. Start Local LLM (`munin-qwen3.5-9B` GGUF) & Polish
+The `transcribe` process runs GPU preflight (unloading any resident Ollama model first) before loading `edda-v0.2-duo` from the pinned 40-char commit SHA (`asr.primary.revision`), and exits cleanly after finishing so PyTorch releases all GPU VRAM before Stage 3. After downloading the model snapshot once, set `asr.primary.local_files_only: true` to enforce offline-only ASR loading.
+
+### 3. Start Local LLM (`munin-qwen3.5-9B` GGUF) & Polish
+
+Only **loopback** URLs (`localhost`, `127.0.0.1`, `::1`) are accepted; HTTP proxies and redirects are disabled so private transcripts never leave your machine.
 
 **Option A — `llama.cpp` (Recommended):**
 
@@ -57,15 +65,22 @@ The `transcribe` process exits cleanly after finishing so PyTorch releases all G
 ./scripts/start_llama_server.sh
 ```
 
-**Option B — Ollama (must pull a GGUF repo, not safetensors):**
+**Option B — Ollama (native `/api/chat` with `num_ctx: 16384` and `think: false`):**
 
 ```bash
 ollama pull hf.co/mradermacher/munin-qwen3.5-9B-GGUF:Q5_K_M
 ```
 
-Update `llm.base_url: "http://localhost:11434/v1"`, `llm.model`, and `llm.is_ollama: true` in `config.yaml` if using Ollama.
+In `config.yaml`, set:
 
-Run polishing and QA guardrails:
+```yaml
+llm:
+  is_ollama: true
+  model: "hf.co/mradermacher/munin-qwen3.5-9B-GGUF:Q5_K_M"
+  ollama_base_url: "http://127.0.0.1:11434"
+```
+
+Run polishing and QA guardrails (truncated `finish_reason: length` / `done_reason: length` responses are rejected before saving):
 
 ```bash
 interview-pipe preflight --stage polish
@@ -73,35 +88,39 @@ interview-pipe polish
 interview-pipe status
 ```
 
-### 5. Review, Refine Glossary/Few-Shot & Export
+### 4. Review, Refine Glossary/Few-Shot & Export
 
 ```bash
-# Create review/*_final.md (never overwrites existing edits) + HTML audio-jump viewer
+# Seed/refresh untouched review/*_final.md + build offline CSP-locked HTML review pages
 interview-pipe review-pack
 ```
 
-Open `review/block_000_review.html` in Firefox or Chromium. Clicking any `[MM:SS]` timestamp jumps the embedded audio player to `t - 1.5 s` and plays immediately. Edit `review/block_000_final.md` in VS Code or any Markdown editor.
+Open `review/block_000_review.html` in Firefox or Chromium. Clicking any validated `[MM:SS]` timestamp jumps the embedded audio player to `t - 1.5 s` and plays immediately. Edit `review/block_000_final.md` in VS Code or any Markdown editor.
 
 After every 2–3 blocks:
 
 1. Append newly discovered proper names / mishearings to `prompts/glossary.yaml`.
 2. Add recurring voice/grammar habits (max 8 total) to `prompts/few_shot.yaml`.
-3. Re-polish only remaining unreviewed blocks whose prompt hash changed:
+3. Re-polish remaining **unedited / unapproved** blocks whose effective request hash changed (untouched seeded `review/*_final.md` copies are refreshed automatically; human-edited or approved files are never overwritten):
    ```bash
    interview-pipe polish --repolish-stale
    ```
-4. Mark finished blocks approved (optional tracking):
+4. Explicitly approve each reviewed block (bound to its `content_hash`):
    ```bash
    interview-pipe approve block_000
+   # or after reviewing everything:
+   interview-pipe approve --all
    ```
 
-When all blocks are reviewed and `[?]` markers are resolved:
+When all contiguous blocks are reviewed, explicitly approved, and `[?]` markers are resolved:
 
 ```bash
 interview-pipe export --docx
 ```
 
-Outputs are written to `exports/livshistorie_samlet.md` (clean reader edition), `exports/livshistorie_arkiv.md` (timestamped archival edition with SHA-256 provenance), and optionally `exports/livshistorie_samlet.docx` (via `pandoc`).
+*(`--allow-unresolved` waives only `[?]` marker checks — it never waives missing blocks or missing approvals.)*
+
+Outputs are written to `exports/livshistorie_samlet.md` (clean reader edition), `exports/livshistorie_arkiv.md` (YAML-serialized provenance + per-block actual model IDs + visible `[MM:SS]` timestamps), and optionally `exports/livshistorie_samlet.docx` (via `pandoc`).
 
 ## VRAM Notes (RTX 3080 — 12 GB)
 
@@ -109,7 +128,7 @@ Outputs are written to `exports/livshistorie_samlet.md` (clean reader edition), 
 - `edda-v0.2-duo` (fp16) uses ~5.5–7.0 GB VRAM.
 - `munin-qwen3.5-9B` `Q5_K_M` (6.7 GB) + Q8_0 KV cache at `num_ctx=16384` uses ~8.2–9.5 GB VRAM.
 - If you hit OOM during Stage 3, override `HF_FILE=munin-qwen3.5-9B.Q4_K_M.gguf` or `CTX_SIZE=8192`.
-- Before re-running Stage 2 ASR after using Ollama, `interview-pipe preflight --stage asr` automatically unloads resident Ollama models when `llm.auto_unload_ollama_before_asr: true`.
+- `preflight --stage asr` and `transcribe` always check for resident Ollama models when `llm.auto_unload_ollama_before_asr: true` and verify free VRAM independently afterwards.
 
 ## Dual-ASR (`KlangAI/pianissimo-da`)
 

@@ -1,7 +1,13 @@
 from __future__ import annotations
 
-from interview_pipe.blocks import build_semantic_blocks
+from pathlib import Path
+
+import pytest
+
+from interview_pipe.blocks import build_semantic_blocks, write_blocks_from_workspace
+from interview_pipe.config import init_workspace, load_config, load_manifest, update_manifest
 from interview_pipe.models import BlocksConfig, Utterance
+from interview_pipe.utils import atomic_write_text, write_jsonl_atomic
 
 
 def _utt(idx: int, words: int, gap_ms: int = 200, speaker: str = "Far", end_punct: str = ".") -> Utterance:
@@ -28,17 +34,42 @@ def test_build_semantic_blocks_prefers_pause_and_speaker_change() -> None:
     )
     utts = [
         _utt(1, 25),
-        _utt(2, 20),  # 45 words (in range, small gap)
-        _utt(3, 15, gap_ms=2500, speaker="Interviewer"),  # strong break BEFORE utt 3
+        _utt(2, 20),
+        _utt(3, 15, gap_ms=2500, speaker="Interviewer"),
         _utt(4, 25, speaker="Far"),
         _utt(5, 25, speaker="Far"),
     ]
     blocks = build_semantic_blocks(utts, cfg)
     assert len(blocks) == 2
-    # Should split cleanly right before the long pause + speaker change at utt 3
     assert [u.utt_id for u in blocks[0].utterances] == ["utt_00001", "utt_00002"]
     assert blocks[1].utterances[0].utt_id == "utt_00003"
     assert blocks[1].prev_context_raw != ""
-    assert "utt_00002" not in blocks[1].prev_context_raw  # formatted as [MM:SS] Speaker: text
+    assert all(b.content_hash for b in blocks)
     assert blocks[0].word_count <= cfg.hard_max_words
     assert blocks[1].word_count <= cfg.hard_max_words
+
+
+def test_write_blocks_guards_rebuild_after_review_and_clears_stale_approvals(tmp_path: Path) -> None:
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    u1 = _utt(1, 20)
+    write_jsonl_atomic(tmp_path / "asr" / "edda_utterances.jsonl", [u1.model_dump()])
+    blocks1 = write_blocks_from_workspace(tmp_path, cfg)
+    assert len(blocks1) == 1
+
+    # Simulate human review + approval
+    reviewed_path = tmp_path / "review" / "block_000_final.md"
+    human_edit = "<!-- 00:10 --> **Far:** Mine håndredigerede noter.\n"
+    atomic_write_text(reviewed_path, human_edit)
+    update_manifest(tmp_path, lambda m: m.approved_blocks.__setitem__("block_000", blocks1[0].content_hash))
+
+    # Change utterance text -> rebuilding without force_rebuild must fail
+    u1_mod = u1.model_copy(update={"text": u1.text + " ekstra ord."})
+    write_jsonl_atomic(tmp_path / "asr" / "edda_utterances.jsonl", [u1_mod.model_dump()])
+    with pytest.raises(RuntimeError, match="after review/approval has begun"):
+        write_blocks_from_workspace(tmp_path, cfg)
+
+    # With force_rebuild=True, blocks rebuild, human edit stays intact, stale approval cleared
+    write_blocks_from_workspace(tmp_path, cfg, force_rebuild=True)
+    assert reviewed_path.read_text(encoding="utf-8") == human_edit
+    assert "block_000" not in load_manifest(tmp_path).approved_blocks

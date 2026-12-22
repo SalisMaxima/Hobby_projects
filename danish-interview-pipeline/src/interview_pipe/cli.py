@@ -13,11 +13,11 @@ from .asr_edda import transcribe_utterances_edda
 from .asr_pianissimo import run_secondary_asr_and_merge
 from .audio import run_preprocess
 from .blocks import write_blocks_from_workspace
-from .config import init_workspace, load_config, load_manifest, save_manifest
+from .config import init_workspace, load_config, load_manifest, update_manifest
 from .diarize import preview_speakers as compute_speaker_preview
 from .diarize import run_diarization
 from .export import ExportValidationError, run_export
-from .models import QAReport
+from .models import Block, Manifest, QAReport
 from .polish import (
     compute_prompt_hash,
     load_few_shot,
@@ -60,7 +60,7 @@ def preflight(
     ),
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Validate ffmpeg, source SHA-256, GPU VRAM headroom (and Ollama unload), or LLM endpoint."""
+    """Validate ffmpeg, source SHA-256, GPU VRAM headroom (and Ollama unload), or loopback LLM."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
     try:
@@ -83,11 +83,11 @@ def preflight(
 @app.command()
 def preprocess(
     pilot_seconds: int | None = typer.Option(
-        None, "--pilot-seconds", help="Process only the first N seconds (e.g., 300 for a 5-min pilot)."
+        None, "--pilot-seconds", help="Process only the first N seconds (use a separate pilot workspace)."
     ),
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Normalize source audio (highpass + loudnorm, 16 kHz mono) and run Silero VAD."""
+    """Verify source SHA-256, normalize audio (16 kHz mono), and run Silero VAD."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
     utts = run_preprocess(ws, cfg, pilot_seconds=pilot_seconds)
@@ -102,7 +102,7 @@ def preprocess(
 def diarize(
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Run optional pyannote 3.1 speaker diarization and align with VAD utterances."""
+    """Run optional pyannote 3.x speaker diarization and align contiguously with VAD utterances."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
     utts = run_diarization(ws, cfg)
@@ -134,14 +134,19 @@ def transcribe(
     dual: bool = typer.Option(
         False, "--dual", help="Also run KlangAI/pianissimo-da secondary ASR and score disagreements."
     ),
+    force_rebuild: bool = typer.Option(
+        False,
+        "--force-rebuild",
+        help="Allow rebuilding semantic blocks even if review has started (clears stale approvals).",
+    ),
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Transcribe utterances with edda-v0.2-duo (+ optional dual-ASR) and build semantic blocks."""
+    """Transcribe utterances with pinned edda-v0.2-duo (+ optional dual-ASR) and build blocks."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
     primary = transcribe_utterances_edda(ws, cfg)
     merged = run_secondary_asr_and_merge(ws, cfg, enable_dual=dual)
-    blocks = write_blocks_from_workspace(ws, cfg)
+    blocks = write_blocks_from_workspace(ws, cfg, force_rebuild=force_rebuild)
     warns = sum(1 for u in primary if "repetition_detected" in u.warnings)
     console.print(
         f"[green]Transcribe complete:[/green] {len(merged)} utterances, "
@@ -154,7 +159,7 @@ def polish(
     repolish_stale: bool = typer.Option(
         False,
         "--repolish-stale",
-        help="Re-polish unreviewed blocks whose prompt/glossary/few-shot hash changed.",
+        help="Re-polish unedited/unapproved blocks whose effective request hash changed.",
     ),
     block: str | None = typer.Option(
         None, "--block", help="Explicitly re-polish a single block ID (e.g., block_003)."
@@ -178,45 +183,67 @@ def polish(
 def review_pack(
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Initialize missing review/*_final.md files and generate HTML audio-jump review pages."""
+    """Seed/refresh untouched review/*_final.md files and generate offline HTML review pages."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
     result = generate_review_pack(ws, cfg)
     console.print(
         f"[green]Review pack ready:[/green] {len(result['html_pages'])} HTML page(s), "
-        f"{len(result['initialized_finals'])} newly initialized final Markdown file(s)."
+        f"{len(result['initialized_finals'])} initialized, "
+        f"{len(result['refreshed_finals'])} refreshed untouched seed(s)."
     )
 
 
 @app.command()
 def approve(
-    block_id: str = typer.Argument(..., help="Block ID to mark approved (e.g., block_000)."),
+    block_id: str | None = typer.Argument(None, help="Block ID to approve (e.g., block_000)."),
+    all_blocks: bool = typer.Option(False, "--all", help="Approve all blocks that have review/*_final.md."),
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Record a reviewed block as approved in manifest.json."""
+    """Record explicit human approval (bound to block content_hash) in manifest.json."""
     ws = _resolve_ws(workspace)
-    final_path = ws / "review" / f"{block_id}_final.md"
-    if not final_path.exists():
-        console.print(f"[red]Missing {final_path}.[/red]")
+    if not block_id and not all_blocks:
+        console.print("[red]Specify a block_id or pass --all.[/red]")
         raise typer.Exit(code=1)
-    manifest = load_manifest(ws)
-    if block_id not in manifest.approved_blocks:
-        manifest.approved_blocks.append(block_id)
-        manifest.approved_blocks.sort()
-        save_manifest(ws, manifest)
-    console.print(f"[green]Approved:[/green] {block_id}")
+
+    target_ids: list[str]
+    if all_blocks:
+        target_ids = sorted(p.stem for p in (ws / "blocks").glob("block_*.json"))
+    else:
+        assert block_id is not None
+        target_ids = [block_id]
+
+    approved_now: list[str] = []
+    for bid in target_ids:
+        blk_path = ws / "blocks" / f"{bid}.json"
+        final_path = ws / "review" / f"{bid}_final.md"
+        if not blk_path.exists():
+            console.print(f"[red]Missing {blk_path}.[/red]")
+            raise typer.Exit(code=1)
+        if not final_path.exists() or final_path.stat().st_size == 0:
+            console.print(f"[red]Missing or empty {final_path}.[/red]")
+            raise typer.Exit(code=1)
+        block = Block.model_validate_json(blk_path.read_text(encoding="utf-8"))
+
+        def _mark(m: Manifest, b_id: str = bid, b_hash: str = block.content_hash) -> None:
+            m.approved_blocks[b_id] = b_hash
+
+        update_manifest(ws, _mark)
+        approved_now.append(bid)
+
+    console.print(f"[green]Approved:[/green] {', '.join(approved_now)}")
 
 
 @app.command()
 def status(
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Print per-block QA, staleness, [?] count, and human review status."""
+    """Print per-block QA, staleness, [?] count, and hash-verified approval status."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
     manifest = load_manifest(ws)
 
-    current_hash = compute_prompt_hash(
+    current_prompt_hash = compute_prompt_hash(
         load_system_prompt(ws),
         load_glossary(ws),
         load_few_shot(ws),
@@ -235,6 +262,7 @@ def status(
 
     for bf in block_files:
         bid = bf.stem
+        block = Block.model_validate_json(bf.read_text(encoding="utf-8"))
         pol_md = ws / "polished" / f"{bid}.md"
         qa_json = ws / "polished" / f"{bid}.qa.json"
         rev_md = ws / "review" / f"{bid}_final.md"
@@ -243,12 +271,22 @@ def status(
         if qa_json.exists():
             qa = QAReport.model_validate_json(qa_json.read_text(encoding="utf-8"))
 
-        is_stale = bool(qa and qa.prompt_hash != current_hash)
+        block_mismatch = bool(
+            qa and block.content_hash and qa.block_content_hash and qa.block_content_hash != block.content_hash
+        )
+        is_stale = bool(qa and (qa.prompt_hash != current_prompt_hash or block_mismatch))
         ratio_str = f"{qa.word_ratio:.2f}" if qa else "-"
-        unc_count = rev_md.read_text(encoding="utf-8").count("[?]") if rev_md.exists() else (qa.uncertainty_count if qa else 0)
+        unc_count = (
+            rev_md.read_text(encoding="utf-8").count("[?]")
+            if rev_md.exists()
+            else (qa.uncertainty_count if qa else 0)
+        )
         flags_str = ", ".join(qa.flags) if (qa and qa.flags) else ("ok" if qa else "-")
+        if block_mismatch:
+            flags_str = f"block_changed, {flags_str}"
 
-        if bid in manifest.approved_blocks:
+        approved_val = manifest.approved_blocks.get(bid)
+        if approved_val is not None and (not block.content_hash or approved_val == block.content_hash):
             rev_state = "[green]approved[/green]"
         elif rev_md.exists():
             rev_state = "[cyan]in_review[/cyan]"
@@ -271,12 +309,14 @@ def status(
 @app.command()
 def export(
     allow_unresolved: bool = typer.Option(
-        False, "--allow-unresolved", help="Export even if [?] markers remain in review/*_final.md."
+        False,
+        "--allow-unresolved",
+        help="Allow [?] markers in output (does NOT waive missing blocks or approvals).",
     ),
     docx: bool = typer.Option(False, "--docx", help="Also generate DOCX via pandoc."),
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Validate completeness / unresolved [?] markers and assemble final exports."""
+    """Validate contiguous blocks, approvals, and [?] markers, then assemble final exports."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
     try:

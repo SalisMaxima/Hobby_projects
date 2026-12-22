@@ -1,0 +1,87 @@
+project:
+  name: "Fars livshistorie"
+  language: "da"
+  workspace_dir: "~/dad-interview"
+
+audio:
+  source_file: "audio/original/interview.mp3"
+  stereo_speaker_split: false
+  highpass_hz: 80
+  loudnorm_target_i: -16.0
+  loudnorm_tp: -1.5
+  loudnorm_lra: 11.0
+  # Default speaker label when diarization is disabled
+  default_speaker: "Far"
+  # Used only when stereo_speaker_split: true
+  left_channel_speaker: "Far"
+  right_channel_speaker: "Interviewer"
+
+vad:
+  min_speech_duration_ms: 250
+  min_silence_duration_ms: 450
+  speech_pad_ms: 200
+  target_min_utterance_s: 8.0
+  max_utterance_s: 28.0
+  merge_gap_ms: 1200
+  # Match Intel Core i5-13600KF P-cores (6P+8E)
+  cpu_threads: 6
+
+diarization:
+  enabled: true
+  model: "pyannote/speaker-diarization-3.1"
+  num_speakers: 2
+  min_overlap_ratio: 0.80
+  speaker_map:
+    SPEAKER_00: "Far"
+    SPEAKER_01: "Interviewer"
+
+asr:
+  primary:
+    model: "danish-foundation-models/edda-v0.2-duo"
+    # Pinned 40-char HF commit SHA for audited trust_remote_code execution
+    revision: "6fc9516433a9e8b28910419063e7f352d56aa2ad"
+    # Set true after downloading the snapshot once to enforce offline-only loading
+    local_files_only: false
+    dtype: "float16"
+    device: "cuda"
+    use_prev_prompt: true
+    max_prompt_gap_ms: 3000
+    min_free_vram_mib: 8000
+    repetition_trim_ms: 200
+  secondary:
+    enabled: false
+    backend: "gguf" # gguf | onnx | nemo
+    model: "KlangAI/pianissimo-da-gguf"
+    gguf_path: ""
+    transcribe_cli: "transcribe-cli"
+    disagreement_threshold: 0.85
+
+blocks:
+  target_min_words: 450
+  target_max_words: 650
+  hard_max_words: 750
+  preferred_pause_ms: 1500
+  prev_context_utterances: 3
+
+llm:
+  # Default points to llama-server (scripts/start_llama_server.sh).
+  # Must be a loopback URL (localhost / 127.0.0.1 / ::1).
+  # For Ollama, set is_ollama: true (uses native /api/chat at ollama_base_url so num_ctx and think: false apply).
+  base_url: "http://127.0.0.1:8080/v1"
+  model: "munin-qwen3.5-9B.Q5_K_M.gguf"
+  temperature: 0.18
+  top_p: 0.9
+  num_ctx: 16384
+  max_tokens: 4096
+  disable_thinking: true
+  is_ollama: false
+  timeout_s: 180
+  max_retries: 3
+  auto_unload_ollama_before_asr: true
+  ollama_base_url: "http://127.0.0.1:11434"
+
+qa:
+  min_word_ratio: 0.68
+  max_word_ratio: 1.15
+  check_years: true
+  check_context_bleed: true

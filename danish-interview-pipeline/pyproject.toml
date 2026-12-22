@@ -27,7 +27,7 @@ asr = [
     "silero-vad",
 ]
 diarize = [
-    "pyannote.audio>=3.3",
+    "pyannote.audio>=3.3,<4.0",
 ]
 onnx = [
     "onnx-asr[cpu,hub]",
@@ -42,6 +42,9 @@ interview-pipe = "interview_pipe.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+interview_pipe = ["templates/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

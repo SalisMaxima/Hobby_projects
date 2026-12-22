@@ -1,12 +1,21 @@
-"""Pause-aware semantic block builder for Stage 3 LLM editing."""
+"""Pause-aware semantic block builder with content-hash integrity protection."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
-from .config import load_manifest, save_manifest
+from .config import load_manifest, update_manifest
 from .models import Block, BlocksConfig, PipelineConfig, Utterance
-from .utils import atomic_write_json, count_words, format_timestamp_mmss, read_jsonl
+from .utils import (
+    atomic_write_json,
+    count_words,
+    format_timestamp_mmss,
+    read_jsonl_resumable,
+    sha256_file,
+    sha256_text,
+)
 
 
 def _split_score(prev_u: Utterance, next_u: Utterance, preferred_pause_ms: int) -> int:
@@ -32,6 +41,28 @@ def _format_prev_context(utterances: list[Utterance], count: int) -> str:
         ts = format_timestamp_mmss(u.start_ms)
         lines.append(f"[{ts}] {spk}{u.text.strip()}")
     return "\n".join(lines)
+
+
+def compute_block_content_hash(utterances: list[Utterance]) -> str:
+    """Compute a deterministic hash representing a block's exact utterances and provenance."""
+    payload = [
+        {
+            "utt_id": u.utt_id,
+            "start_ms": u.start_ms,
+            "end_ms": u.end_ms,
+            "audio_channel": u.audio_channel,
+            "speaker": u.speaker,
+            "text": u.text,
+            "model": u.model,
+            "model_revision": u.model_revision,
+            "secondary_text": u.secondary_text,
+            "secondary_model": u.secondary_model,
+            "secondary_backend": u.secondary_backend,
+            "agreement_score": u.agreement_score,
+        }
+        for u in utterances
+    ]
+    return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
 def build_semantic_blocks(utterances: list[Utterance], cfg: BlocksConfig) -> list[Block]:
@@ -65,7 +96,6 @@ def build_semantic_blocks(utterances: list[Utterance], cfg: BlocksConfig) -> lis
             if words_so_far >= cfg.target_min_words:
                 sc = _split_score(utterances[end - 1], utterances[end], cfg.preferred_pause_ms)
                 dist = abs(words_so_far - cfg.target_max_words)
-                # Prefer higher pause/speaker score; break ties closer to target_max_words
                 if sc > best_score or (sc == best_score and dist < best_distance):
                     best_score = sc
                     best_distance = dist
@@ -85,6 +115,7 @@ def build_semantic_blocks(utterances: list[Utterance], cfg: BlocksConfig) -> lis
                 start_ms=chunk[0].start_ms,
                 end_ms=chunk[-1].end_ms,
                 word_count=sum(count_words(u.text) for u in chunk),
+                content_hash=compute_block_content_hash(chunk),
                 utterances=chunk,
                 prev_context_raw=prev_ctx,
             )
@@ -95,18 +126,49 @@ def build_semantic_blocks(utterances: list[Utterance], cfg: BlocksConfig) -> lis
     return blocks
 
 
-def write_blocks_from_workspace(workspace: Path, cfg: PipelineConfig) -> list[Block]:
-    """Read merged (or edda) ASR utterances and write blocks/block_NNN.json."""
-    asr_path = workspace / "asr" / "merged_utterances.jsonl"
-    if not asr_path.exists():
-        asr_path = workspace / "asr" / "edda_utterances.jsonl"
-    if not asr_path.exists():
+def write_blocks_from_workspace(
+    workspace: Path,
+    cfg: PipelineConfig,
+    force_rebuild: bool = False,
+) -> list[Block]:
+    """Read current ASR utterances, guard reviewed artifacts on rebuild, and write blocks."""
+    manifest = load_manifest(workspace)
+    edda_path = workspace / "asr" / "edda_utterances.jsonl"
+    merged_path = workspace / "asr" / "merged_utterances.jsonl"
+
+    merged_meta = manifest.stages.get("asr_merged", {})
+    edda_sha = sha256_file(edda_path) if edda_path.exists() else ""
+
+    if merged_path.exists() and merged_meta.get("edda_sha256") in ("", edda_sha):
+        asr_path = merged_path
+    elif edda_path.exists():
+        asr_path = edda_path
+    elif merged_path.exists():
+        asr_path = merged_path
+    else:
         raise FileNotFoundError(
             f"No ASR utterances found in {workspace / 'asr'}. Run `interview-pipe transcribe` first."
         )
 
-    utterances = [Utterance.model_validate(r) for r in read_jsonl(asr_path)]
+    utterances = [Utterance.model_validate(r) for r in read_jsonl_resumable(asr_path)[0]]
     blocks = build_semantic_blocks(utterances, cfg.blocks)
+    new_hashes = {b.block_id: b.content_hash for b in blocks}
+
+    old_hashes = manifest.stages.get("blocks", {}).get("block_hashes", {})
+    review_dir = workspace / "review"
+    has_reviewed_files = review_dir.exists() and any(review_dir.glob("block_*_final.md"))
+    changed_after_review = (has_reviewed_files or bool(manifest.approved_blocks)) and (
+        old_hashes != new_hashes
+    )
+
+    if changed_after_review and not force_rebuild:
+        raise RuntimeError(
+            "Rebuilding blocks would change block boundaries or text after review/approval has begun. "
+            "Use a new workspace (recommended for full runs after a pilot), or pass --force-rebuild "
+            "to rebuild blocks (existing review/*_final.md files will NOT be deleted, and stale "
+            "approvals will be cleared)."
+        )
+
     blocks_dir = workspace / "blocks"
     blocks_dir.mkdir(parents=True, exist_ok=True)
     for old in blocks_dir.glob("block_*.json"):
@@ -114,10 +176,20 @@ def write_blocks_from_workspace(workspace: Path, cfg: PipelineConfig) -> list[Bl
     for blk in blocks:
         atomic_write_json(blocks_dir / f"{blk.block_id}.json", blk.model_dump())
 
-    manifest = load_manifest(workspace)
-    manifest.stages["blocks"] = {
-        "block_count": len(blocks),
-        "total_words": sum(b.word_count for b in blocks),
-    }
-    save_manifest(workspace, manifest)
+    def _record(m: Any) -> None:
+        m.stages["blocks"] = {
+            "block_count": len(blocks),
+            "block_ids": [b.block_id for b in blocks],
+            "block_hashes": new_hashes,
+            "total_words": sum(b.word_count for b in blocks),
+            "asr_source": str(asr_path.relative_to(workspace)),
+        }
+        # Clear approvals whose block content_hash no longer matches
+        m.approved_blocks = {
+            bid: h
+            for bid, h in m.approved_blocks.items()
+            if h and new_hashes.get(bid) == h
+        }
+
+    update_manifest(workspace, _record)
     return blocks

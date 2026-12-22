@@ -4,9 +4,14 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from interview_pipe.blocks import compute_block_content_hash
 from interview_pipe.config import init_workspace, load_config
 from interview_pipe.models import Block, FewShotFile, GlossaryFile, LlmConfig, QaConfig, Utterance
 from interview_pipe.polish import (
+    TruncatedResponseError,
+    call_ollama_chat,
     call_openai_chat,
     compute_prompt_hash,
     evaluate_qa,
@@ -14,10 +19,17 @@ from interview_pipe.polish import (
     run_polish,
     strip_thinking_tags,
 )
-from interview_pipe.utils import atomic_write_json
+from interview_pipe.review import generate_review_pack
+from interview_pipe.utils import atomic_write_json, atomic_write_text
 
 
-def _sample_block(text: str = "Jeg blev født i 1954 i Vester Nebel og startede i skole i 1961.") -> Block:
+def _sample_block(
+    text: str = "Jeg blev født i 1954 i Vester Nebel og startede i skole i 1961.",
+    secondary_text: str | None = "Jeg blev født i 1954 i Vester Nebel.",
+    agreement_score: float | None = 0.70,
+    block_id: str = "block_000",
+    index: int = 0,
+) -> Block:
     u = Utterance(
         utt_id="utt_00001",
         start_ms=12_000,
@@ -25,15 +37,18 @@ def _sample_block(text: str = "Jeg blev født i 1954 i Vester Nebel og startede 
         duration_ms=13_000,
         speaker="Far",
         text=text,
-        secondary_text="Jeg blev født i 1954 i Vester Nebel.",
-        agreement_score=0.70,
+        model="danish-foundation-models/edda-v0.2-duo",
+        model_revision="6fc9516433a9e8b28910419063e7f352d56aa2ad",
+        secondary_text=secondary_text,
+        agreement_score=agreement_score,
     )
     return Block(
-        block_id="block_000",
-        index=0,
+        block_id=block_id,
+        index=index,
         start_ms=12_000,
         end_ms=25_000,
         word_count=len(text.split()),
+        content_hash=compute_block_content_hash([u]),
         utterances=[u],
     )
 
@@ -60,11 +75,12 @@ def test_render_user_prompt_includes_alt_only_on_disagreement() -> None:
     assert "[ALT:" not in prompt_no_alt
 
 
-def test_evaluate_qa_flags_dropped_year_omission_and_missing_anchors() -> None:
+def test_evaluate_qa_flags_dropped_year_omission_and_paragraph_anchors() -> None:
     blk = _sample_block()
+    # One paragraph has an anchor, second paragraph lacks an anchor, plus an out-of-range anchor
     report = evaluate_qa(
         block=blk,
-        polished_md="Jeg blev født i Vester Nebel.",
+        polished_md="<!-- 00:12 --> Jeg blev født i Vester Nebel.\n\nAndet afsnit uden anker.\n\n<!-- 05:00 --> Sent.",
         prev_context="",
         prompt_hash="abc",
         model_id="munin",
@@ -72,17 +88,34 @@ def test_evaluate_qa_flags_dropped_year_omission_and_missing_anchors() -> None:
         thinking_leaked=True,
     )
     assert report.passed is False
-    assert "possible_omission" in report.flags
     assert "dropped_year" in report.flags
     assert set(report.missing_years) == {"1954", "1961"}
     assert "missing_anchors" in report.flags
+    assert "invalid_anchor_timestamp" in report.flags
+    assert "05:00" in report.invalid_anchors
     assert "thinking_leaked" in report.flags
 
 
-def test_evaluate_qa_detects_context_bleed() -> None:
+def test_evaluate_qa_excludes_speaker_labels_from_word_ratio() -> None:
+    blk = _sample_block("Ja det gjorde vi.")
+    report = evaluate_qa(
+        block=blk,
+        polished_md="<!-- 00:12 --> **Far:** Ja, det gjorde vi.",
+        prev_context="",
+        prompt_hash="abc",
+        model_id="munin",
+        qa_cfg=QaConfig(min_word_ratio=0.68, max_word_ratio=1.15),
+    )
+    assert report.raw_words == 4
+    assert report.polished_words == 4
+    assert report.word_ratio == 1.0
+    assert report.passed is True
+
+
+def test_evaluate_qa_detects_formatted_context_bleed() -> None:
     blk = _sample_block("Og så flyttede vi til Odense i 1972 for at arbejde.")
-    prev = "Det var sidste sommer i Kolding før vi rejste mod Fyn."
-    polished = "<!-- 00:12 --> Det var sidste sommer i Kolding før vi rejste mod Fyn. Så flyttede vi til Odense i 1972."
+    prev = "[00:12] Far: Det var sidste sommer i Kolding før vi rejste mod Fyn."
+    polished = "<!-- 00:12 --> **Far:** Det var sidste sommer i Kolding før vi rejste mod Fyn. Så flyttede vi til Odense i 1972."
     report = evaluate_qa(
         block=blk,
         polished_md=polished,
@@ -95,61 +128,136 @@ def test_evaluate_qa_detects_context_bleed() -> None:
     assert "context_bleed" in report.flags
 
 
-def test_run_polish_repolish_stale_protects_reviewed_files(tmp_path: Path) -> None:
+def test_review_pack_then_glossary_edit_refreshes_untouched_seed_only(tmp_path: Path) -> None:
     init_workspace(tmp_path)
     cfg = load_config(tmp_path)
 
-    b0 = _sample_block("Jeg blev født i 1954 i Vester Nebel og husker gården tydeligt.")
-    b1 = _sample_block("Vi rejste til Kolding i 1968 og mødte mange gode folk.").model_copy(
-        update={
-            "block_id": "block_001",
-            "index": 1,
-            "utterances": [
-                _sample_block("Vi rejste til Kolding i 1968 og mødte mange gode folk.").utterances[0].model_copy(
-                    update={"secondary_text": None, "agreement_score": None}
-                )
-            ],
-        }
+    b0 = _sample_block("Jeg blev født i 1954 i Vester Nebel og husker gården tydeligt.", secondary_text=None, agreement_score=None)
+    b1 = _sample_block(
+        "Vi rejste til Kolding i 1968 og mødte mange gode folk.",
+        secondary_text=None,
+        agreement_score=None,
+        block_id="block_001",
+        index=1,
     )
     atomic_write_json(tmp_path / "blocks" / "block_000.json", b0.model_dump())
     atomic_write_json(tmp_path / "blocks" / "block_001.json", b1.model_dump())
 
-    calls: list[tuple[str, float]] = []
-
-    def fake_llm(sys_msg: str, usr_msg: str, freq_pen: float) -> str:
-        calls.append((usr_msg, freq_pen))
-        target_part = usr_msg.split("Rens følgende interviewuddrag", 1)[-1]
-        if "1954" in target_part:
+    def fake_llm_v1(sys_msg: str, usr_msg: str, freq_pen: float) -> str:
+        target = usr_msg.split("Rens følgende interviewuddrag", 1)[-1]
+        if "1954" in target:
             return "<!-- 00:12 --> **Far:** Jeg blev født i 1954 i Vester Nebel og husker gården tydeligt."
         return "<!-- 00:12 --> **Far:** Vi rejste til Kolding i 1968 og mødte mange gode folk."
 
-    reports = run_polish(tmp_path, cfg, llm_call_fn=fake_llm)
-    assert len(reports) == 2
+    reports = run_polish(tmp_path, cfg, llm_call_fn=fake_llm_v1)
     assert all(r.passed for r in reports)
-    assert len(calls) == 2
 
-    # Human edits block_000 final Markdown
+    # Run review-pack BEFORE glossary edit (seeds BOTH block_000_final.md and block_001_final.md)
+    generate_review_pack(tmp_path, cfg)
+
+    # Human edits block_000_final.md ONLY; block_001_final.md remains untouched seed
     reviewed_b0 = tmp_path / "review" / "block_000_final.md"
     human_text = "<!-- 00:12 --> **Far:** MIN HÅNDREDIGEREDE TEKST 1954.\n"
     reviewed_b0.write_text(human_text, encoding="utf-8")
 
-    # Update glossary -> makes both blocks stale
+    # Update glossary -> both blocks stale
     (tmp_path / "prompts" / "glossary.yaml").write_text(
         "entries:\n  - canonical: 'Vester Nebel'\n", encoding="utf-8"
     )
-    calls.clear()
-    run_polish(tmp_path, cfg, repolish_stale=True, llm_call_fn=fake_llm)
+    calls: list[str] = []
 
-    # Only block_001 (unreviewed) should be re-polished; block_000 must stay untouched!
+    def fake_llm_v2(sys_msg: str, usr_msg: str, freq_pen: float) -> str:
+        calls.append(usr_msg)
+        return "<!-- 00:12 --> **Far:** Vi rejste til Kolding i 1968 og mødte rigtig gode folk."
+
+    run_polish(tmp_path, cfg, repolish_stale=True, llm_call_fn=fake_llm_v2)
+
+    # block_000 was edited -> protected; block_001 was untouched seed -> re-polished AND refreshed!
     assert len(calls) == 1
-    assert "1968" in calls[0][0].split("Rens følgende interviewuddrag", 1)[-1]
+    assert "1968" in calls[0].split("Rens følgende interviewuddrag", 1)[-1]
     assert reviewed_b0.read_text(encoding="utf-8") == human_text
+    assert "rigtig gode folk" in (tmp_path / "review" / "block_001_final.md").read_text(encoding="utf-8")
+
+
+def test_polish_detects_mismatched_draft_sha256(tmp_path: Path) -> None:
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    b0 = _sample_block("Vi arbejdede i 1975.", secondary_text=None, agreement_score=None)
+    atomic_write_json(tmp_path / "blocks" / "block_000.json", b0.model_dump())
+
+    run_polish(tmp_path, cfg, llm_call_fn=lambda s, u, f: "<!-- 00:12 --> **Far:** Vi arbejdede i 1975.")
+    # Corrupt draft after QA was written -> normal rerun must NOT skip it
+    atomic_write_text(tmp_path / "polished" / "block_000.md", "<!-- 00:12 --> PARTIAL CORRUPT\n")
+
+    calls = 0
+
+    def _regen(s: str, u: str, f: float) -> str:
+        nonlocal calls
+        calls += 1
+        return "<!-- 00:12 --> **Far:** Vi arbejdede i 1975."
+
+    run_polish(tmp_path, cfg, llm_call_fn=_regen)
+    assert calls == 1
+
+
+def test_call_openai_and_ollama_reject_truncation_and_use_native_ollama(tmp_path: Path) -> None:
+    # OpenAI-compat normal call
+    ok_resp = MagicMock()
+    ok_resp.read.return_value = json.dumps(
+        {"choices": [{"finish_reason": "stop", "message": {"content": "Hej"}}]}
+    ).encode("utf-8")
+    ok_resp.__enter__.return_value = ok_resp
+
+    with patch("interview_pipe.polish.local_urlopen", return_value=ok_resp) as mock_open:
+        cfg_llama = LlmConfig(is_ollama=False, disable_thinking=True)
+        assert call_openai_chat(cfg_llama, "sys", "usr") == "Hej"
+        sent = json.loads(mock_open.call_args[0][0].data.decode("utf-8"))
+        assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # OpenAI-compat finish_reason='length' rejected
+    trunc_resp = MagicMock()
+    trunc_resp.read.return_value = json.dumps(
+        {"choices": [{"finish_reason": "length", "message": {"content": "Afbrudt"}}]}
+    ).encode("utf-8")
+    trunc_resp.__enter__.return_value = trunc_resp
+    with (
+        patch("interview_pipe.polish.local_urlopen", return_value=trunc_resp),
+        pytest.raises(TruncatedResponseError, match="finish_reason='length'"),
+    ):
+        call_openai_chat(LlmConfig(), "sys", "usr")
+
+    # Ollama native /api/chat sends options.num_ctx and think=False
+    ol_ok = MagicMock()
+    ol_ok.read.return_value = json.dumps(
+        {"done_reason": "stop", "message": {"content": "Hej fra Ollama"}}
+    ).encode("utf-8")
+    ol_ok.__enter__.return_value = ol_ok
+    with patch("interview_pipe.polish.local_urlopen", return_value=ol_ok) as mock_ol:
+        cfg_ol = LlmConfig(is_ollama=True, num_ctx=16384, disable_thinking=True)
+        assert call_ollama_chat(cfg_ol, "sys", "usr") == "Hej fra Ollama"
+        req = mock_ol.call_args[0][0]
+        assert req.full_url.endswith("/api/chat")
+        sent = json.loads(req.data.decode("utf-8"))
+        assert sent["think"] is False
+        assert sent["options"]["num_ctx"] == 16384
+
+    # Ollama done_reason='length' rejected
+    ol_trunc = MagicMock()
+    ol_trunc.read.return_value = json.dumps(
+        {"done_reason": "length", "message": {"content": "Afbrudt"}}
+    ).encode("utf-8")
+    ol_trunc.__enter__.return_value = ol_trunc
+    with (
+        patch("interview_pipe.polish.local_urlopen", return_value=ol_trunc),
+        pytest.raises(TruncatedResponseError, match="done_reason='length'"),
+    ):
+        call_ollama_chat(LlmConfig(is_ollama=True), "sys", "usr")
 
 
 def test_run_polish_retries_on_repetition_loop(tmp_path: Path) -> None:
     init_workspace(tmp_path)
     cfg = load_config(tmp_path)
-    b0 = _sample_block("Vi arbejdede på værkstedet hele vinteren i 1975.")
+    b0 = _sample_block("Vi arbejdede på værkstedet hele vinteren i 1975.", secondary_text=None, agreement_score=None)
     atomic_write_json(tmp_path / "blocks" / "block_000.json", b0.model_dump())
 
     penalties: list[float] = []
@@ -164,28 +272,6 @@ def test_run_polish_retries_on_repetition_loop(tmp_path: Path) -> None:
     assert penalties == [0.0, 0.2]
     assert reports[0].repetition_warning is None
     assert reports[0].passed is True
-
-
-def test_call_openai_chat_payload_for_llama_and_ollama() -> None:
-    resp_body = json.dumps({"choices": [{"message": {"content": "Hej"}}]}).encode("utf-8")
-    mock_resp = MagicMock()
-    mock_resp.read.return_value = resp_body
-    mock_resp.__enter__.return_value = mock_resp
-
-    with patch("urllib.request.urlopen", return_value=mock_resp) as mock_open:
-        cfg_llama = LlmConfig(is_ollama=False, disable_thinking=True)
-        out = call_openai_chat(cfg_llama, "sys", "usr")
-        assert out == "Hej"
-        sent = json.loads(mock_open.call_args[0][0].data.decode("utf-8"))
-        assert sent["chat_template_kwargs"] == {"enable_thinking": False}
-
-    with patch("urllib.request.urlopen", return_value=mock_resp) as mock_open:
-        cfg_ollama = LlmConfig(is_ollama=True, num_ctx=16384, disable_thinking=True)
-        out = call_openai_chat(cfg_ollama, "sys", "usr")
-        assert out == "Hej"
-        sent = json.loads(mock_open.call_args[0][0].data.decode("utf-8"))
-        assert sent["think"] is False
-        assert sent["options"]["num_ctx"] == 16384
 
 
 def test_prompt_hash_changes_on_glossary_edit() -> None:

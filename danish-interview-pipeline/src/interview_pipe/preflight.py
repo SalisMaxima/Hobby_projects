@@ -1,4 +1,4 @@
-"""Preflight environment, SHA-256 provenance, VRAM, and endpoint checks."""
+"""Preflight environment, SHA-256 provenance, VRAM, and loopback endpoint checks."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Literal
 
-from .config import load_manifest, save_manifest
+from .config import load_manifest, update_manifest
 from .models import PipelineConfig
+from .net import local_urlopen, validate_loopback_url
 from .utils import sha256_file
 
 
@@ -51,9 +52,11 @@ def verify_source_audio(workspace: Path, cfg: PipelineConfig) -> tuple[Path, str
             "Original recordings must remain immutable. Use a new workspace for a different recording."
         )
 
-    manifest.source_file = str(cfg.audio.source_file)
-    manifest.source_sha256 = digest
-    save_manifest(workspace, manifest)
+    def _record(m: Any) -> None:
+        m.source_file = str(cfg.audio.source_file)
+        m.source_sha256 = digest
+
+    update_manifest(workspace, _record)
     return source_path, digest
 
 
@@ -91,14 +94,14 @@ def query_gpu_vram_mib() -> list[dict[str, Any]]:
     return gpus
 
 
-def unload_ollama_models(ollama_base: str = "http://localhost:11434", timeout_s: int = 10) -> list[str]:
-    """Unload any models currently held resident in VRAM by Ollama.
+def unload_ollama_models(ollama_base: str = "http://127.0.0.1:11434", timeout_s: int = 10) -> list[str]:
+    """Unload any models currently held resident in VRAM by local Ollama.
 
     Returns the list of unloaded model names. Quietly returns [] if Ollama is unreachable.
     """
-    base = ollama_base.rstrip("/")
+    base = validate_loopback_url(ollama_base).rstrip("/")
     try:
-        with urllib.request.urlopen(f"{base}/api/ps", timeout=timeout_s) as resp:
+        with local_urlopen(f"{base}/api/ps", timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
         return []
@@ -114,18 +117,49 @@ def unload_ollama_models(ollama_base: str = "http://localhost:11434", timeout_s:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s):
+            with local_urlopen(req, timeout=timeout_s):
                 unloaded.append(name)
         except (urllib.error.URLError, TimeoutError, OSError):
             continue
     return unloaded
 
 
+def ensure_asr_gpu_ready(cfg: PipelineConfig) -> dict[str, Any]:
+    """Always unload resident Ollama models (if enabled) and independently verify free VRAM."""
+    info: dict[str, Any] = {"ollama_unloaded": [], "gpus": []}
+    if cfg.llm.auto_unload_ollama_before_asr:
+        info["ollama_unloaded"] = unload_ollama_models(cfg.llm.ollama_base_url)
+
+    gpus = query_gpu_vram_mib()
+    info["gpus"] = gpus
+
+    if cfg.asr.primary.device == "cuda":
+        if not gpus:
+            raise PreflightError(
+                "No NVIDIA GPU detected via nvidia-smi while asr.primary.device='cuda'."
+            )
+        min_vram = cfg.asr.primary.min_free_vram_mib
+        free_mib = gpus[0]["free_mib"]
+        if free_mib < min_vram:
+            raise PreflightError(
+                f"Insufficient free GPU VRAM on {gpus[0]['name']}: "
+                f"{free_mib} MiB free < {min_vram} MiB required. "
+                "Stop llama-server or run `ollama stop <model>` before starting ASR."
+            )
+    return info
+
+
 def check_llm_endpoint(cfg: PipelineConfig, timeout_s: int = 10) -> list[str]:
-    """Verify the OpenAI-compatible /models endpoint responds and return available IDs."""
-    url = f"{cfg.llm.base_url.rstrip('/')}/models"
+    """Verify the loopback-only LLM endpoint responds without proxies or redirects."""
+    if cfg.llm.is_ollama:
+        base = validate_loopback_url(cfg.llm.ollama_base_url).rstrip("/")
+        url = f"{base}/api/tags"
+    else:
+        base = validate_loopback_url(cfg.llm.base_url).rstrip("/")
+        url = f"{base}/models"
+
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+        with local_urlopen(url, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         raise PreflightError(
@@ -133,6 +167,8 @@ def check_llm_endpoint(cfg: PipelineConfig, timeout_s: int = 10) -> list[str]:
             "Start llama-server (scripts/start_llama_server.sh) or Ollama before running Stage 3."
         ) from exc
 
+    if cfg.llm.is_ollama:
+        return [str(m.get("name", "")) for m in data.get("models", []) if m.get("name")]
     return [str(m.get("id", "")) for m in data.get("data", []) if m.get("id")]
 
 
@@ -152,33 +188,14 @@ def run_preflight(
     report["source_sha256"] = digest
 
     if stage == "asr":
-        gpus = query_gpu_vram_mib()
-        report["gpus"] = gpus
-        min_vram = cfg.asr.primary.min_free_vram_mib
-        if gpus and gpus[0]["free_mib"] < min_vram and cfg.llm.auto_unload_ollama_before_asr:
-            unloaded = unload_ollama_models(cfg.llm.ollama_base_url)
-            report["ollama_unloaded"] = unloaded
-            gpus = query_gpu_vram_mib()
-            report["gpus"] = gpus
-
-        if cfg.asr.primary.device == "cuda":
-            if not gpus:
-                raise PreflightError(
-                    "No NVIDIA GPU detected via nvidia-smi while asr.primary.device='cuda'."
-                )
-            free_mib = gpus[0]["free_mib"]
-            if free_mib < min_vram:
-                raise PreflightError(
-                    f"Insufficient free GPU VRAM on {gpus[0]['name']}: "
-                    f"{free_mib} MiB free < {min_vram} MiB required. "
-                    "Stop llama-server or run `ollama stop <model>` before starting ASR."
-                )
+        gpu_info = ensure_asr_gpu_ready(cfg)
+        report.update(gpu_info)
     elif stage == "polish":
         model_ids = check_llm_endpoint(cfg)
         report["available_models"] = model_ids
         if model_ids and cfg.llm.model not in model_ids:
             report["model_warning"] = (
-                f"Configured model '{cfg.llm.model}' not explicitly listed in /models: {model_ids}"
+                f"Configured model '{cfg.llm.model}' not explicitly listed by endpoint: {model_ids}"
             )
     else:
         raise ValueError(f"Unknown preflight stage: {stage!r}")

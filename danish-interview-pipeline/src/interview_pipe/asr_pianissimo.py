@@ -7,15 +7,16 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import soundfile as sf
 import yaml
 
-from .asr_edda import _slice_audio
+from .asr_edda import _slice_audio, resolve_utterance_wav
 from .audio import SAMPLE_RATE
-from .config import load_manifest, save_manifest
+from .config import update_manifest
 from .models import GlossaryFile, PipelineConfig, Utterance
-from .utils import read_jsonl, tokenize_normalized, write_jsonl_atomic
+from .utils import read_jsonl_resumable, sha256_file, tokenize_normalized, write_jsonl_atomic
 
 
 def compute_agreement_score(text_a: str, text_b: str) -> float:
@@ -32,19 +33,32 @@ def compute_agreement_score(text_a: str, text_b: str) -> float:
 def merge_asr_outputs(
     primary: list[Utterance],
     secondary_map: dict[str, str],
+    secondary_model: str | None = None,
+    secondary_backend: str | None = None,
 ) -> list[Utterance]:
-    """Attach optional secondary ASR hypotheses and disagreement scores."""
+    """Attach optional secondary ASR hypotheses, disagreement scores, and actual provenance."""
     merged: list[Utterance] = []
     for u in primary:
         sec_text = secondary_map.get(u.utt_id)
         if sec_text is None:
-            merged.append(u.model_copy())
+            merged.append(
+                u.model_copy(
+                    update={
+                        "secondary_text": None,
+                        "secondary_model": None,
+                        "secondary_backend": None,
+                        "agreement_score": None,
+                    }
+                )
+            )
         else:
             score = compute_agreement_score(u.text, sec_text)
             merged.append(
                 u.model_copy(
                     update={
                         "secondary_text": sec_text.strip(),
+                        "secondary_model": secondary_model,
+                        "secondary_backend": secondary_backend,
                         "agreement_score": score,
                     }
                 )
@@ -53,10 +67,10 @@ def merge_asr_outputs(
 
 
 def _run_pianissimo_gguf(
-    master_wav: Path,
+    workspace: Path,
     utterances: list[Utterance],
     cfg: PipelineConfig,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], str]:
     cli = cfg.asr.secondary.transcribe_cli
     if not shutil.which(cli):
         raise RuntimeError(
@@ -72,7 +86,8 @@ def _run_pianissimo_gguf(
     with tempfile.TemporaryDirectory(prefix="pianissimo_") as tmp_dir:
         for u in utterances:
             slice_wav = Path(tmp_dir) / f"{u.utt_id}.wav"
-            audio = _slice_audio(master_wav, u.start_ms, u.end_ms)
+            wav_path = resolve_utterance_wav(workspace, u)
+            audio = _slice_audio(wav_path, u.start_ms, u.end_ms)
             sf.write(slice_wav, audio, SAMPLE_RATE, subtype="PCM_16")
             proc = subprocess.run(
                 [cli, "-m", gguf_path, "-l", cfg.project.language, str(slice_wav)],
@@ -81,14 +96,15 @@ def _run_pianissimo_gguf(
                 check=True,
             )
             out[u.utt_id] = proc.stdout.strip()
-    return out
+    model_id = Path(gguf_path).name
+    return out, model_id
 
 
 def _run_pianissimo_onnx(
-    master_wav: Path,
+    workspace: Path,
     utterances: list[Utterance],
     cfg: PipelineConfig,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], str]:
     try:
         import onnx_asr
     except ImportError as exc:
@@ -96,15 +112,17 @@ def _run_pianissimo_onnx(
             "Secondary ASR backend 'onnx' requires onnx-asr: pip install -e \".[onnx]\""
         ) from exc
 
-    model = onnx_asr.load_model("KlangAI/pianissimo-da-onnx", quantization="int8")
+    model_id = "KlangAI/pianissimo-da-onnx"
+    model = onnx_asr.load_model(model_id, quantization="int8")
     out: dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="pianissimo_onnx_") as tmp_dir:
         for u in utterances:
             slice_wav = Path(tmp_dir) / f"{u.utt_id}.wav"
-            audio = _slice_audio(master_wav, u.start_ms, u.end_ms)
+            wav_path = resolve_utterance_wav(workspace, u)
+            audio = _slice_audio(wav_path, u.start_ms, u.end_ms)
             sf.write(slice_wav, audio, SAMPLE_RATE, subtype="PCM_16")
             out[u.utt_id] = str(model.recognize(str(slice_wav))).strip()
-    return out
+    return out, f"{model_id}:int8"
 
 
 def _load_glossary_phrases(workspace: Path) -> list[str]:
@@ -118,10 +136,9 @@ def _load_glossary_phrases(workspace: Path) -> list[str]:
 
 def _run_pianissimo_nemo(
     workspace: Path,
-    master_wav: Path,
     utterances: list[Utterance],
     cfg: PipelineConfig,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], str]:
     try:
         import copy
 
@@ -133,8 +150,9 @@ def _run_pianissimo_nemo(
             "Secondary ASR backend 'nemo' requires nemo_toolkit[asr] (recommended in a separate venv)."
         ) from exc
 
+    model_id = "KlangAI/pianissimo-da"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = ASRModel.from_pretrained("KlangAI/pianissimo-da", map_location=device).eval()
+    model = ASRModel.from_pretrained(model_id, map_location=device).eval()
 
     phrases = _load_glossary_phrases(workspace)
     if phrases:
@@ -156,7 +174,8 @@ def _run_pianissimo_nemo(
             wav_paths: list[str] = []
             for u in utterances:
                 slice_wav = Path(tmp_dir) / f"{u.utt_id}.wav"
-                audio = _slice_audio(master_wav, u.start_ms, u.end_ms)
+                wav_path = resolve_utterance_wav(workspace, u)
+                audio = _slice_audio(wav_path, u.start_ms, u.end_ms)
                 sf.write(slice_wav, audio, SAMPLE_RATE, subtype="PCM_16")
                 wav_paths.append(str(slice_wav))
             with torch.inference_mode():
@@ -167,7 +186,7 @@ def _run_pianissimo_nemo(
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-    return out
+    return out, model_id
 
 
 def run_secondary_asr_and_merge(
@@ -175,48 +194,57 @@ def run_secondary_asr_and_merge(
     cfg: PipelineConfig,
     enable_dual: bool = False,
 ) -> list[Utterance]:
-    """Run optional KlangAI/pianissimo-da and write asr/merged_utterances.jsonl."""
+    """Run optional KlangAI/pianissimo-da on per-channel audio and write asr/merged_utterances.jsonl."""
     edda_path = workspace / "asr" / "edda_utterances.jsonl"
     if not edda_path.exists():
         raise FileNotFoundError(f"Missing {edda_path}. Run Edda ASR first.")
 
-    primary = [Utterance.model_validate(r) for r in read_jsonl(edda_path)]
+    edda_sha = sha256_file(edda_path)
+    primary = [Utterance.model_validate(r) for r in read_jsonl_resumable(edda_path)[0]]
     secondary_map: dict[str, str] = {}
+    sec_model: str | None = None
+    sec_backend: str | None = None
 
     if enable_dual or cfg.asr.secondary.enabled:
-        master_wav = workspace / "audio" / "master_16k.wav"
-        backend = cfg.asr.secondary.backend
-        if backend == "gguf":
-            secondary_map = _run_pianissimo_gguf(master_wav, primary, cfg)
-        elif backend == "onnx":
-            secondary_map = _run_pianissimo_onnx(master_wav, primary, cfg)
-        elif backend == "nemo":
-            secondary_map = _run_pianissimo_nemo(workspace, master_wav, primary, cfg)
+        sec_backend = cfg.asr.secondary.backend
+        if sec_backend == "gguf":
+            secondary_map, sec_model = _run_pianissimo_gguf(workspace, primary, cfg)
+        elif sec_backend == "onnx":
+            secondary_map, sec_model = _run_pianissimo_onnx(workspace, primary, cfg)
+        elif sec_backend == "nemo":
+            secondary_map, sec_model = _run_pianissimo_nemo(workspace, primary, cfg)
         else:
-            raise ValueError(f"Unsupported secondary ASR backend: {backend!r}")
+            raise ValueError(f"Unsupported secondary ASR backend: {sec_backend!r}")
 
         sec_records = [
-            {"utt_id": u_id, "text": text, "backend": backend}
+            {"utt_id": u_id, "text": text, "backend": sec_backend, "model": sec_model}
             for u_id, text in secondary_map.items()
         ]
         write_jsonl_atomic(workspace / "asr" / "pianissimo_utterances.jsonl", sec_records)
 
-    merged = merge_asr_outputs(primary, secondary_map)
-    write_jsonl_atomic(
-        workspace / "asr" / "merged_utterances.jsonl",
-        [u.model_dump() for u in merged],
+    merged = merge_asr_outputs(
+        primary,
+        secondary_map,
+        secondary_model=sec_model,
+        secondary_backend=sec_backend,
     )
+    merged_path = workspace / "asr" / "merged_utterances.jsonl"
+    write_jsonl_atomic(merged_path, [u.model_dump() for u in merged])
 
     threshold = cfg.asr.secondary.disagreement_threshold
     disagreements = sum(
         1 for u in merged if u.agreement_score is not None and u.agreement_score < threshold
     )
-    manifest = load_manifest(workspace)
-    manifest.stages["asr_merged"] = {
-        "dual_enabled": bool(secondary_map),
-        "backend": cfg.asr.secondary.backend if secondary_map else None,
-        "utterance_count": len(merged),
-        "disagreements": disagreements,
-    }
-    save_manifest(workspace, manifest)
+
+    def _record(m: Any) -> None:
+        m.stages["asr_merged"] = {
+            "dual_enabled": bool(secondary_map),
+            "backend": sec_backend if secondary_map else None,
+            "model": sec_model if secondary_map else None,
+            "edda_sha256": edda_sha,
+            "utterance_count": len(merged),
+            "disagreements": disagreements,
+        }
+
+    update_manifest(workspace, _record)
     return merged

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +15,29 @@ _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
 
 
 def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
-    """Write text atomically via a temp file + fsync + os.replace."""
+    """Write text atomically using a unique temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp_path, "w", encoding=encoding, newline="\n") as f:
-        f.write(content)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, path)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_name = f.name
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if tmp_name and os.path.exists(tmp_name):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        raise
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -49,6 +66,48 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
             if stripped:
                 items.append(json.loads(stripped))
     return items
+
+
+def read_jsonl_resumable(path: Path) -> tuple[list[dict[str, Any]], bool]:
+    """Read JSONL rows, recovering cleanly if only the final row is torn/truncated.
+
+    Corruption on any non-final line raises ValueError.
+    Returns (valid_items, recovered_torn_tail).
+    """
+    if not path.exists():
+        return [], False
+
+    raw_lines: list[tuple[int, str]] = []
+    with open(path, encoding="utf-8") as f:
+        for line_no, line in enumerate(f, start=1):
+            stripped = line.strip()
+            if stripped:
+                raw_lines.append((line_no, stripped))
+
+    if not raw_lines:
+        return [], False
+
+    items: list[dict[str, Any]] = []
+    recovered = False
+    last_idx = len(raw_lines) - 1
+    for idx, (line_no, stripped) in enumerate(raw_lines):
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            if idx == last_idx:
+                recovered = True
+                break
+            raise ValueError(f"Corrupt JSONL line {line_no} in {path}: {exc}") from exc
+        if not isinstance(obj, dict):
+            if idx == last_idx:
+                recovered = True
+                break
+            raise ValueError(f"Expected JSON object on line {line_no} in {path}")
+        items.append(obj)
+
+    if recovered:
+        write_jsonl_atomic(path, items)
+    return items, recovered
 
 
 def write_jsonl_atomic(path: Path, records: list[dict[str, Any]]) -> None:

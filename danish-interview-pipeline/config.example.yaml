@@ -38,6 +38,10 @@ diarization:
 asr:
   primary:
     model: "danish-foundation-models/edda-v0.2-duo"
+    # Pinned 40-char HF commit SHA for audited trust_remote_code execution
+    revision: "6fc9516433a9e8b28910419063e7f352d56aa2ad"
+    # Set true after downloading the snapshot once to enforce offline-only loading
+    local_files_only: false
     dtype: "float16"
     device: "cuda"
     use_prev_prompt: true
@@ -61,20 +65,20 @@ blocks:
 
 llm:
   # Default points to llama-server (scripts/start_llama_server.sh).
-  # For Ollama, use: http://localhost:11434/v1
-  base_url: "http://localhost:8080/v1"
+  # Must be a loopback URL (localhost / 127.0.0.1 / ::1).
+  # For Ollama, set is_ollama: true (uses native /api/chat at ollama_base_url so num_ctx and think: false apply).
+  base_url: "http://127.0.0.1:8080/v1"
   model: "munin-qwen3.5-9B.Q5_K_M.gguf"
   temperature: 0.18
   top_p: 0.9
   num_ctx: 16384
   max_tokens: 4096
   disable_thinking: true
-  # Set true when calling Ollama's OpenAI-compat endpoint if you want native options sent
   is_ollama: false
   timeout_s: 180
   max_retries: 3
   auto_unload_ollama_before_asr: true
-  ollama_base_url: "http://localhost:11434"
+  ollama_base_url: "http://127.0.0.1:11434"
 
 qa:
   min_word_ratio: 0.68

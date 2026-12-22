@@ -1,28 +1,37 @@
-"""Stage 4: Static HTML side-by-side review generator with clickable audio timestamp jumps."""
+"""Stage 4: Offline static HTML side-by-side review generator with validated audio jumps."""
 
 from __future__ import annotations
 
 import html
 import re
 from pathlib import Path
+from typing import Any
 
+from .config import load_manifest, update_manifest
 from .models import Block, PipelineConfig, QAReport
-from .utils import atomic_write_text, format_timestamp_mmss, parse_timestamp_to_seconds
+from .utils import atomic_write_text, format_timestamp_mmss, parse_timestamp_to_seconds, sha256_text
 
-_ANCHOR_COMMENT_RE = re.compile(r"<!--\s*((?:\d+:)?\d{2}:\d{2})\s*-->")
+_CSP_META = (
+    '<meta http-equiv="Content-Security-Policy" '
+    "content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src 'self';\">"
+)
 
 
-def _render_polished_html(polished_md: str) -> str:
-    """Escape Markdown text and turn <!-- MM:SS --> anchors + [?] into interactive elements."""
+def _render_polished_html(polished_md: str, block: Block) -> str:
+    """Escape Markdown text and render validated <!-- MM:SS --> anchors + [?] badges."""
     escaped = html.escape(polished_md)
+    min_sec = max(0, block.start_ms // 1000)
+    max_sec = (block.end_ms // 1000) + 1
 
     def _anchor_btn(match: re.Match[str]) -> str:
         ts = match.group(1)
         secs = parse_timestamp_to_seconds(ts)
-        return (
-            f'<button class="ts-btn" type="button" onclick="seekAudio({secs})">'
-            f"&#9654; {ts}</button>"
-        )
+        if min_sec <= secs <= max_sec:
+            return (
+                f'<button class="ts-btn" type="button" onclick="seekAudio({secs})">'
+                f"&#9654; {ts}</button>"
+            )
+        return f'<span class="badge warn" title="Uden for blokkens tidsinterval">⚠ {ts}</span>'
 
     escaped = re.sub(r"&lt;!--\s*((?:\d+:)?\d{2}:\d{2})\s*--&gt;", _anchor_btn, escaped)
     escaped = escaped.replace("[?]", '<mark class="uncertain">[?]</mark>')
@@ -99,13 +108,14 @@ def _build_review_html(
     )
 
     raw_html = _render_raw_html(block, disagreement_threshold)
-    pol_html = _render_polished_html(polished_md)
+    pol_html = _render_polished_html(polished_md, block)
     title = f"{project_name} – {block.block_id} ({format_timestamp_mmss(block.start_ms)}–{format_timestamp_mmss(block.end_ms)})"
 
     return f"""<!DOCTYPE html>
 <html lang="da">
 <head>
 <meta charset="utf-8">
+{_CSP_META}
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
 <style>
@@ -138,10 +148,7 @@ def _build_review_html(
     border-bottom: 1px solid var(--border);
     padding: 0.75rem 1.25rem;
   }}
-  h1 {{
-    margin: 0 0 0.4rem 0;
-    font-size: 1.05rem;
-  }}
+  h1 {{ margin: 0 0 0.4rem 0; font-size: 1.05rem; }}
   .qa-banner {{
     padding: 0.45rem 0.75rem;
     border-radius: 6px;
@@ -159,9 +166,7 @@ def _build_review_html(
     gap: 1rem;
     padding: 1rem 1.25rem 2rem;
   }}
-  @media (max-width: 900px) {{
-    main {{ grid-template-columns: 1fr; }}
-  }}
+  @media (max-width: 900px) {{ main {{ grid-template-columns: 1fr; }} }}
   section {{
     background: var(--panel);
     border: 1px solid var(--border);
@@ -251,7 +256,7 @@ def _build_review_html(
 
 
 def generate_review_pack(workspace: Path, cfg: PipelineConfig) -> dict[str, list[Path]]:
-    """Initialize missing review/*_final.md files and generate HTML audio-jump review pages."""
+    """Seed/refresh untouched review/*_final.md files and build offline CSP HTML review pages."""
     polished_dir = workspace / "polished"
     blocks_dir = workspace / "blocks"
     review_dir = workspace / "review"
@@ -265,7 +270,9 @@ def generate_review_pack(workspace: Path, cfg: PipelineConfig) -> dict[str, list
             f"No polished Markdown files in {polished_dir}. Run `interview-pipe polish` first."
         )
 
+    manifest = load_manifest(workspace)
     initialized_finals: list[Path] = []
+    refreshed_finals: list[Path] = []
     html_pages: list[Path] = []
 
     for pol_path in pol_files:
@@ -275,23 +282,50 @@ def generate_review_pack(workspace: Path, cfg: PipelineConfig) -> dict[str, list
             continue
         block = Block.model_validate_json(blk_path.read_text(encoding="utf-8"))
         polished_md = pol_path.read_text(encoding="utf-8")
+        polished_sha = sha256_text(polished_md)
 
         qa_path = polished_dir / f"{block_id}.qa.json"
         qa: QAReport | None = None
         if qa_path.exists():
             qa = QAReport.model_validate_json(qa_path.read_text(encoding="utf-8"))
+            if (
+                block.content_hash
+                and qa.block_content_hash
+                and qa.block_content_hash != block.content_hash
+            ):
+                raise RuntimeError(
+                    f"Polished draft/QA for {block_id} is stale relative to {blk_path}. "
+                    f"Run `interview-pipe polish --block {block_id}` first."
+                )
 
-        # CRITICAL: Never overwrite existing human-reviewed final Markdown!
         final_md = review_dir / f"{block_id}_final.md"
+        seed_info = manifest.review_seeds.get(block_id, {})
+        is_approved = block_id in manifest.approved_blocks and (
+            not block.content_hash or manifest.approved_blocks[block_id] == block.content_hash
+        )
+
         if not final_md.exists():
             atomic_write_text(final_md, polished_md)
             initialized_finals.append(final_md)
 
-        # Optional meld-friendly raw clean text
+            def _record_init(m: Any, bid: str = block_id, sha: str = polished_sha, bhash: str = block.content_hash) -> None:
+                m.review_seeds[bid] = {"seed_sha256": sha, "block_content_hash": bhash}
+
+            manifest = update_manifest(workspace, _record_init)
+        elif not is_approved and seed_info.get("seed_sha256"):
+            current_sha = sha256_text(final_md.read_text(encoding="utf-8"))
+            if current_sha == seed_info["seed_sha256"] and current_sha != polished_sha:
+                atomic_write_text(final_md, polished_md)
+                refreshed_finals.append(final_md)
+
+                def _record_refresh(m: Any, bid: str = block_id, sha: str = polished_sha, bhash: str = block.content_hash) -> None:
+                    m.review_seeds[bid] = {"seed_sha256": sha, "block_content_hash": bhash}
+
+                manifest = update_manifest(workspace, _record_refresh)
+
         raw_clean = work_dir / f"{block_id}_raw_clean.txt"
         atomic_write_text(raw_clean, _render_raw_clean_text(block))
 
-        # Static HTML side-by-side viewer with audio jump
         html_path = review_dir / f"{block_id}_review.html"
         html_doc = _build_review_html(
             block=block,
@@ -303,4 +337,8 @@ def generate_review_pack(workspace: Path, cfg: PipelineConfig) -> dict[str, list
         atomic_write_text(html_path, html_doc)
         html_pages.append(html_path)
 
-    return {"initialized_finals": initialized_finals, "html_pages": html_pages}
+    return {
+        "initialized_finals": initialized_finals,
+        "refreshed_finals": refreshed_finals,
+        "html_pages": html_pages,
+    }
