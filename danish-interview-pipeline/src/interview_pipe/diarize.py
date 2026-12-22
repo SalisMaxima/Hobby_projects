@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections import defaultdict
 from pathlib import Path
@@ -9,7 +10,21 @@ from typing import Any
 
 from .config import load_manifest, update_manifest
 from .models import PipelineConfig, Utterance
-from .utils import format_timestamp_mmss, read_jsonl, write_jsonl_atomic
+from .preflight import ensure_gpu_ready
+from .utils import format_timestamp_mmss, read_jsonl, sha256_text, write_jsonl_atomic
+
+
+def compute_diarization_settings_fingerprint(cfg: PipelineConfig) -> str:
+    """Hash effective diarization configuration so speaker_map/enabled changes invalidate labels."""
+    payload = {
+        "enabled": cfg.diarization.enabled,
+        "model": cfg.diarization.model,
+        "num_speakers": cfg.diarization.num_speakers,
+        "min_overlap_ratio": cfg.diarization.min_overlap_ratio,
+        "speaker_map": cfg.diarization.speaker_map,
+        "default_speaker": cfg.audio.default_speaker,
+    }
+    return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
 def _overlap_ms(a_start: int, a_end: int, b_start: int, b_end: int) -> int:
@@ -26,7 +41,6 @@ def _build_contiguous_subsegments(
     if not overlapping:
         return []
 
-    # Step 1: Resolve turn overlaps into non-overlapping sorted intervals (first-come wins on ties)
     clipped = sorted(overlapping, key=lambda x: (x[0], -(x[1] - x[0])))
     resolved: list[tuple[int, int, str]] = []
     for s_ms, e_ms, spk in clipped:
@@ -43,7 +57,6 @@ def _build_contiguous_subsegments(
     if not resolved:
         return []
 
-    # Step 2: Merge adjacent same-speaker intervals separated by <= 300 ms
     merged: list[tuple[int, int, str]] = [resolved[0]]
     for s_ms, e_ms, spk in resolved[1:]:
         prev_s, prev_e, prev_spk = merged[-1]
@@ -52,7 +65,6 @@ def _build_contiguous_subsegments(
         else:
             merged.append((s_ms, e_ms, spk))
 
-    # Step 3: Fill leading gap, trailing gap, and interior gaps (midpoint split)
     first_s, first_e, first_spk = merged[0]
     merged[0] = (utt_start, first_e, first_spk)
 
@@ -67,7 +79,6 @@ def _build_contiguous_subsegments(
     last_s, _, last_spk = merged[-1]
     merged[-1] = (last_s, utt_end, last_spk)
 
-    # Step 4: Absorb any sliver < min_piece_ms into an adjacent segment instead of dropping audio
     while len(merged) > 1:
         short_idx = next((i for i, (s, e, _) in enumerate(merged) if (e - s) < min_piece_ms), None)
         if short_idx is None:
@@ -84,14 +95,12 @@ def _build_contiguous_subsegments(
         else:
             ps, pe, pspk = merged[short_idx - 1]
             ns, ne, nspk = merged[short_idx + 1]
-            # Merge into whichever neighbor is longer
             if (pe - ps) >= (ne - ns):
                 merged[short_idx - 1] = (ps, se, pspk)
             else:
                 merged[short_idx + 1] = (ss, ne, nspk)
             merged.pop(short_idx)
 
-    # Step 5: Re-merge consecutive identical speakers produced by absorption
     collapsed: list[tuple[int, int, str]] = [merged[0]]
     for s_ms, e_ms, spk in merged[1:]:
         prev_s, _, prev_spk = collapsed[-1]
@@ -110,11 +119,7 @@ def assign_speakers_to_utterances(
     default_speaker: str = "Far",
     min_overlap_ratio: float = 0.80,
 ) -> list[Utterance]:
-    """Align diarization speaker turns (start_ms, end_ms, speaker_id) to VAD utterances.
-
-    If a VAD utterance crosses a speaker turn boundary (dominant overlap < min_overlap_ratio),
-    the full original [start_ms, end_ms] span is partitioned contiguously with no audio dropped.
-    """
+    """Align diarization speaker turns (start_ms, end_ms, speaker_id) to VAD utterances."""
     if not utterances:
         return []
     if not turns:
@@ -183,7 +188,7 @@ def assign_speakers_to_utterances(
 
 
 def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
-    """Run optional pyannote 3.x diarization and record preprocess_fingerprint."""
+    """Run optional pyannote 3.x diarization with GPU preflight and settings fingerprint."""
     vad_path = workspace / "work" / "vad_utterances.jsonl"
     if not vad_path.exists():
         raise FileNotFoundError(f"Missing {vad_path}. Run `interview-pipe preprocess` first.")
@@ -191,6 +196,7 @@ def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
 
     manifest = load_manifest(workspace)
     preprocess_fp = manifest.stages.get("preprocess", {}).get("fingerprint", "")
+    settings_fp = compute_diarization_settings_fingerprint(cfg)
 
     out_path = workspace / "work" / "diarized_utterances.jsonl"
     if not cfg.diarization.enabled or cfg.audio.stereo_speaker_split:
@@ -205,6 +211,7 @@ def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
                 "enabled": False,
                 "reason": "stereo_speaker_split" if cfg.audio.stereo_speaker_split else "disabled",
                 "preprocess_fingerprint": preprocess_fp,
+                "settings_fingerprint": settings_fp,
                 "utterance_count": len(labeled),
             }
 
@@ -220,9 +227,13 @@ def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
             "or set diarization.enabled: false in config.yaml."
         ) from exc
 
+    use_cuda = torch.cuda.is_available()
+    if use_cuda:
+        ensure_gpu_ready(cfg, device="cuda", min_free_vram_mib=2500)
+
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN")
     pipeline = Pipeline.from_pretrained(cfg.diarization.model, use_auth_token=hf_token)
-    if torch.cuda.is_available():
+    if use_cuda:
         pipeline.to(torch.device("cuda"))
 
     try:
@@ -253,6 +264,7 @@ def run_diarization(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
             "enabled": True,
             "model": cfg.diarization.model,
             "preprocess_fingerprint": preprocess_fp,
+            "settings_fingerprint": settings_fp,
             "turns": len(turns),
             "utterance_count": len(aligned),
         }

@@ -5,10 +5,9 @@ from __future__ import annotations
 import html
 import re
 from pathlib import Path
-from typing import Any
 
-from .config import load_manifest, update_manifest
-from .models import Block, PipelineConfig, QAReport
+from .config import update_manifest
+from .models import Block, Manifest, PipelineConfig, QAReport
 from .utils import atomic_write_text, format_timestamp_mmss, parse_timestamp_to_seconds, sha256_text
 
 _CSP_META = (
@@ -84,22 +83,19 @@ def _render_raw_clean_text(block: Block) -> str:
 def _build_review_html(
     block: Block,
     polished_md: str,
-    qa: QAReport | None,
+    qa: QAReport,
     disagreement_threshold: float,
     project_name: str,
 ) -> str:
-    qa_class = "ok" if (qa and qa.passed) else "flagged"
-    if qa:
-        flags_str = ", ".join(qa.flags) if qa.flags else "ingen"
-        years_str = f" | Manglende årstal: {', '.join(qa.missing_years)}" if qa.missing_years else ""
-        qa_summary = (
-            f"<strong>QA:</strong> {'OK' if qa.passed else 'TJEK'}"
-            f" &middot; Ordratio: {qa.word_ratio:.2f} ({qa.polished_words}/{qa.raw_words})"
-            f" &middot; [?]: {qa.uncertainty_count}"
-            f" &middot; Flags: {html.escape(flags_str)}{html.escape(years_str)}"
-        )
-    else:
-        qa_summary = "<strong>QA:</strong> Ingen rapport fundet"
+    qa_class = "ok" if qa.passed else "flagged"
+    flags_str = ", ".join(qa.flags) if qa.flags else "ingen"
+    years_str = f" | Manglende årstal: {', '.join(qa.missing_years)}" if qa.missing_years else ""
+    qa_summary = (
+        f"<strong>QA:</strong> {'OK' if qa.passed else 'TJEK'}"
+        f" &middot; Ordratio: {qa.word_ratio:.2f} ({qa.polished_words}/{qa.raw_words})"
+        f" &middot; [?]: {qa.uncertainty_count}"
+        f" &middot; Flags: {html.escape(flags_str)}{html.escape(years_str)}"
+    )
 
     disagreements = sum(
         1
@@ -256,7 +252,7 @@ def _build_review_html(
 
 
 def generate_review_pack(workspace: Path, cfg: PipelineConfig) -> dict[str, list[Path]]:
-    """Seed/refresh untouched review/*_final.md files and build offline CSP HTML review pages."""
+    """Seed/refresh untouched review/*_final.md files under manifest lock and build CSP HTML pages."""
     polished_dir = workspace / "polished"
     blocks_dir = workspace / "blocks"
     review_dir = workspace / "review"
@@ -270,7 +266,6 @@ def generate_review_pack(workspace: Path, cfg: PipelineConfig) -> dict[str, list
             f"No polished Markdown files in {polished_dir}. Run `interview-pipe polish` first."
         )
 
-    manifest = load_manifest(workspace)
     initialized_finals: list[Path] = []
     refreshed_finals: list[Path] = []
     html_pages: list[Path] = []
@@ -285,43 +280,61 @@ def generate_review_pack(workspace: Path, cfg: PipelineConfig) -> dict[str, list
         polished_sha = sha256_text(polished_md)
 
         qa_path = polished_dir / f"{block_id}.qa.json"
-        qa: QAReport | None = None
-        if qa_path.exists():
-            qa = QAReport.model_validate_json(qa_path.read_text(encoding="utf-8"))
-            if (
-                block.content_hash
-                and qa.block_content_hash
-                and qa.block_content_hash != block.content_hash
-            ):
-                raise RuntimeError(
-                    f"Polished draft/QA for {block_id} is stale relative to {blk_path}. "
-                    f"Run `interview-pipe polish --block {block_id}` first."
-                )
+        if not qa_path.exists():
+            raise RuntimeError(
+                f"Missing QA report {qa_path} for {block_id}. "
+                f"Re-run `interview-pipe polish --block {block_id}` first."
+            )
+        qa = QAReport.model_validate_json(qa_path.read_text(encoding="utf-8"))
+        if (
+            block.content_hash
+            and qa.block_content_hash
+            and qa.block_content_hash != block.content_hash
+        ):
+            raise RuntimeError(
+                f"Polished draft/QA for {block_id} is stale relative to {blk_path}. "
+                f"Run `interview-pipe polish --block {block_id}` first."
+            )
+        if qa.draft_sha256 != polished_sha:
+            raise RuntimeError(
+                f"Polished draft {pol_path} does not match QA report draft_sha256. "
+                f"Re-run `interview-pipe polish --block {block_id}` before building the review pack."
+            )
 
         final_md = review_dir / f"{block_id}_final.md"
-        seed_info = manifest.review_seeds.get(block_id, {})
-        is_approved = block_id in manifest.approved_blocks and (
-            not block.content_hash or manifest.approved_blocks[block_id] == block.content_hash
-        )
 
-        if not final_md.exists():
-            atomic_write_text(final_md, polished_md)
-            initialized_finals.append(final_md)
+        def _seed_or_refresh(
+            m: Manifest,
+            bid: str = block_id,
+            bhash: str = block.content_hash,
+            f_path: Path = final_md,
+            p_md: str = polished_md,
+            p_sha: str = polished_sha,
+            q_rep: QAReport = qa,
+        ) -> None:
+            seed_info = m.review_seeds.get(bid, {})
+            is_approved = bid in m.approved_blocks and (
+                not bhash or m.approved_blocks[bid] == bhash
+            )
+            provenance = {
+                "seed_sha256": p_sha,
+                "block_content_hash": bhash,
+                "llm_model": q_rep.model,
+                "asr_primary_models": q_rep.asr_primary_models,
+                "asr_secondary_models": q_rep.asr_secondary_models,
+            }
+            if not f_path.exists():
+                atomic_write_text(f_path, p_md)
+                m.review_seeds[bid] = provenance
+                initialized_finals.append(f_path)
+            elif not is_approved and seed_info.get("seed_sha256"):
+                current_sha = sha256_text(f_path.read_text(encoding="utf-8"))
+                if current_sha == seed_info["seed_sha256"] and current_sha != p_sha:
+                    atomic_write_text(f_path, p_md)
+                    m.review_seeds[bid] = provenance
+                    refreshed_finals.append(f_path)
 
-            def _record_init(m: Any, bid: str = block_id, sha: str = polished_sha, bhash: str = block.content_hash) -> None:
-                m.review_seeds[bid] = {"seed_sha256": sha, "block_content_hash": bhash}
-
-            manifest = update_manifest(workspace, _record_init)
-        elif not is_approved and seed_info.get("seed_sha256"):
-            current_sha = sha256_text(final_md.read_text(encoding="utf-8"))
-            if current_sha == seed_info["seed_sha256"] and current_sha != polished_sha:
-                atomic_write_text(final_md, polished_md)
-                refreshed_finals.append(final_md)
-
-                def _record_refresh(m: Any, bid: str = block_id, sha: str = polished_sha, bhash: str = block.content_hash) -> None:
-                    m.review_seeds[bid] = {"seed_sha256": sha, "block_content_hash": bhash}
-
-                manifest = update_manifest(workspace, _record_refresh)
+        update_manifest(workspace, _seed_or_refresh)
 
         raw_clean = work_dir / f"{block_id}_raw_clean.txt"
         atomic_write_text(raw_clean, _render_raw_clean_text(block))

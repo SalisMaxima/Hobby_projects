@@ -19,6 +19,7 @@ from .diarize import run_diarization
 from .export import ExportValidationError, run_export
 from .models import Block, Manifest, QAReport
 from .polish import (
+    compute_block_effective_request_hash,
     compute_prompt_hash,
     load_few_shot,
     load_glossary,
@@ -44,13 +45,13 @@ def _resolve_ws(workspace: Path | None) -> Path:
 def init(
     target_dir: Path = typer.Argument(..., help="Directory for the private interview workspace."),
 ) -> None:
-    """Scaffold workspace folders, .gitignore, config.yaml, and prompt templates."""
+    """Scaffold workspace folders, .gitignore (preserving existing rules), config, and prompts."""
     created = init_workspace(target_dir)
     console.print(f"[green]Initialized workspace:[/green] {target_dir.expanduser().resolve()}")
     if created:
-        console.print(f"Created {len(created)} file(s).")
+        console.print(f"Created/updated {len(created)} file(s).")
     else:
-        console.print("All template files already existed (left untouched).")
+        console.print("All template files and .gitignore rules already existed (left untouched).")
 
 
 @app.command()
@@ -85,12 +86,17 @@ def preprocess(
     pilot_seconds: int | None = typer.Option(
         None, "--pilot-seconds", help="Process only the first N seconds (use a separate pilot workspace)."
     ),
+    force_reprocess: bool = typer.Option(
+        False,
+        "--force-reprocess",
+        help="Allow replacing audio after review has begun (invalidates dependent stages & approvals).",
+    ),
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Verify source SHA-256, normalize audio (16 kHz mono), and run Silero VAD."""
+    """Verify source SHA-256, stage normalized audio (16 kHz mono), and run Silero VAD."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
-    utts = run_preprocess(ws, cfg, pilot_seconds=pilot_seconds)
+    utts = run_preprocess(ws, cfg, pilot_seconds=pilot_seconds, force_reprocess=force_reprocess)
     forced = sum(1 for u in utts if u.forced_split)
     console.print(
         f"[green]Preprocess complete:[/green] {len(utts)} VAD utterances "
@@ -162,7 +168,7 @@ def polish(
         help="Re-polish unedited/unapproved blocks whose effective request hash changed.",
     ),
     block: str | None = typer.Option(
-        None, "--block", help="Explicitly re-polish a single block ID (e.g., block_003)."
+        None, "--block", help="Explicitly re-polish a single block ID (e.g., block_003 or 003)."
     ),
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
@@ -197,24 +203,34 @@ def review_pack(
 @app.command()
 def approve(
     block_id: str | None = typer.Argument(None, help="Block ID to approve (e.g., block_000)."),
-    all_blocks: bool = typer.Option(False, "--all", help="Approve all blocks that have review/*_final.md."),
+    all_blocks: bool = typer.Option(
+        False, "--all", help="Approve all blocks that have a non-empty review/*_final.md."
+    ),
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Record explicit human approval (bound to block content_hash) in manifest.json."""
+    """Validate all targets first, then atomically record hash-bound approvals in manifest.json."""
     ws = _resolve_ws(workspace)
     if not block_id and not all_blocks:
         console.print("[red]Specify a block_id or pass --all.[/red]")
         raise typer.Exit(code=1)
 
-    target_ids: list[str]
     if all_blocks:
-        target_ids = sorted(p.stem for p in (ws / "blocks").glob("block_*.json"))
+        block_ids = sorted(
+            p.stem
+            for p in (ws / "blocks").glob("block_*.json")
+            if (ws / "review" / f"{p.stem}_final.md").exists()
+            and (ws / "review" / f"{p.stem}_final.md").stat().st_size > 0
+        )
+        if not block_ids:
+            console.print("[red]No blocks with non-empty review/*_final.md found to approve.[/red]")
+            raise typer.Exit(code=1)
     else:
         assert block_id is not None
-        target_ids = [block_id]
+        block_ids = [block_id]
 
-    approved_now: list[str] = []
-    for bid in target_ids:
+    # Validate ALL targets before modifying manifest.json
+    pending_approvals: dict[str, tuple[str, QAReport | None]] = {}
+    for bid in block_ids:
         blk_path = ws / "blocks" / f"{bid}.json"
         final_path = ws / "review" / f"{bid}_final.md"
         if not blk_path.exists():
@@ -224,21 +240,37 @@ def approve(
             console.print(f"[red]Missing or empty {final_path}.[/red]")
             raise typer.Exit(code=1)
         block = Block.model_validate_json(blk_path.read_text(encoding="utf-8"))
+        qa_path = ws / "polished" / f"{bid}.qa.json"
+        qa_rep: QAReport | None = None
+        if qa_path.exists():
+            try:
+                qa_rep = QAReport.model_validate_json(qa_path.read_text(encoding="utf-8"))
+            except ValueError:
+                qa_rep = None
+        pending_approvals[bid] = (block.content_hash, qa_rep)
 
-        def _mark(m: Manifest, b_id: str = bid, b_hash: str = block.content_hash) -> None:
-            m.approved_blocks[b_id] = b_hash
+    def _commit_all(m: Manifest) -> None:
+        for bid, (bhash, qa_rep) in pending_approvals.items():
+            m.approved_blocks[bid] = bhash
+            # Preserve generation provenance with the approved final if not already snapshotted
+            if bid not in m.review_seeds and qa_rep is not None:
+                m.review_seeds[bid] = {
+                    "seed_sha256": "",
+                    "block_content_hash": bhash,
+                    "llm_model": qa_rep.model,
+                    "asr_primary_models": qa_rep.asr_primary_models,
+                    "asr_secondary_models": qa_rep.asr_secondary_models,
+                }
 
-        update_manifest(ws, _mark)
-        approved_now.append(bid)
-
-    console.print(f"[green]Approved:[/green] {', '.join(approved_now)}")
+    update_manifest(ws, _commit_all)
+    console.print(f"[green]Approved:[/green] {', '.join(pending_approvals)}")
 
 
 @app.command()
 def status(
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Interview workspace dir."),
 ) -> None:
-    """Print per-block QA, staleness, [?] count, and hash-verified approval status."""
+    """Print per-block QA, effective request-hash staleness, [?] count, and approval status."""
     ws = _resolve_ws(workspace)
     cfg = load_config(ws)
     manifest = load_manifest(ws)
@@ -260,12 +292,20 @@ def status(
     table.add_column("QA Flags")
     table.add_column("Review")
 
+    prev_polished_md = ""
     for bf in block_files:
         bid = bf.stem
         block = Block.model_validate_json(bf.read_text(encoding="utf-8"))
         pol_md = ws / "polished" / f"{bid}.md"
         qa_json = ws / "polished" / f"{bid}.qa.json"
         rev_md = ws / "review" / f"{bid}_final.md"
+
+        _, _, expected_req_hash = compute_block_effective_request_hash(
+            block=block,
+            prev_polished_md=prev_polished_md,
+            prompt_hash=current_prompt_hash,
+            cfg=cfg,
+        )
 
         qa: QAReport | None = None
         if qa_json.exists():
@@ -274,7 +314,9 @@ def status(
         block_mismatch = bool(
             qa and block.content_hash and qa.block_content_hash and qa.block_content_hash != block.content_hash
         )
-        is_stale = bool(qa and (qa.prompt_hash != current_prompt_hash or block_mismatch))
+        is_stale = bool(
+            qa and ((qa.request_hash != expected_req_hash) if qa.request_hash else (qa.prompt_hash != current_prompt_hash or block_mismatch))
+        )
         ratio_str = f"{qa.word_ratio:.2f}" if qa else "-"
         unc_count = (
             rev_md.read_text(encoding="utf-8").count("[?]")
@@ -302,6 +344,8 @@ def status(
             flags_str,
             rev_state,
         )
+        if pol_md.exists():
+            prev_polished_md = pol_md.read_text(encoding="utf-8")
 
     console.print(table)
 

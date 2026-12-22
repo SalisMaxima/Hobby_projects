@@ -22,7 +22,7 @@ dependencies = [
 asr = [
     "torch",
     "torchaudio",
-    "transformers>=4.57,<5.11",
+    "transformers>=4.57,<4.58",
     "accelerate",
     "silero-vad",
 ]
@@ -45,6 +45,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 interview_pipe = ["templates/*"]
+"interview_pipe.templates" = ["*.yaml", "*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

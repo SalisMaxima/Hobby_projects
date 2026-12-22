@@ -1,4 +1,4 @@
-"""Stage 5: Contiguous completeness, approval, [?] guardrail, and YAML-serialized export."""
+"""Stage 5: Contiguous completeness, approval, external-resource block, and YAML export."""
 
 from __future__ import annotations
 
@@ -15,10 +15,15 @@ from .models import Block, PipelineConfig, QAReport, utc_now_iso
 from .utils import atomic_write_text
 
 _ANCHOR_RE = re.compile(r"<!--\s*((?:\d+:)?\d{2}:\d{2})\s*-->\s*")
+_MD_EXT_IMG_RE = re.compile(r"!\[[^\]]*\]\(\s*<?((?:https?|ftp)://[^)>\s]+|//[^)>\s]+)", flags=re.IGNORECASE)
+_HTML_EXT_SRC_RE = re.compile(
+    r"""<(?:img|image|iframe|script|link|object|embed|source|audio|video)\b[^>]*\b(?:src|href|data)\s*=\s*["']?\s*((?:https?|ftp)://[^"'>\s]+|//[^"'>\s]+)""",
+    flags=re.IGNORECASE,
+)
 
 
 class ExportValidationError(RuntimeError):
-    """Raised when final export fails completeness, approval, or unresolved [?] checks."""
+    """Raised when final export fails completeness, approval, external-resource, or [?] checks."""
 
 
 def scan_unresolved_markers(text: str) -> list[dict[str, Any]]:
@@ -38,6 +43,16 @@ def scan_unresolved_markers(text: str) -> list[dict[str, Any]]:
                 }
             )
     return findings
+
+
+def scan_external_resources(text: str) -> list[str]:
+    """Detect remote URLs in Markdown images or raw HTML tags that Pandoc could fetch."""
+    urls: list[str] = []
+    for match in _MD_EXT_IMG_RE.finditer(text):
+        urls.append(match.group(1))
+    for match in _HTML_EXT_SRC_RE.finditer(text):
+        urls.append(match.group(1))
+    return sorted(set(urls))
 
 
 def _strip_anchors_for_reader(text: str) -> str:
@@ -62,7 +77,6 @@ def _expected_block_ids(blocks_dir: Path, blocks_meta: dict[str, Any]) -> list[s
     existing = sorted(p.stem for p in blocks_dir.glob("block_*.json"))
     if not existing:
         return []
-    # Infer contiguous sequence from max index if manifest lacks block_count
     indices: list[int] = []
     for bid in existing:
         m = re.match(r"^block_(\d+)$", bid)
@@ -79,7 +93,7 @@ def run_export(
     allow_unresolved: bool = False,
     export_docx: bool = False,
 ) -> dict[str, Any]:
-    """Validate contiguous blocks, explicit approvals, and [?] markers, then export."""
+    """Validate contiguous blocks, approvals, external resources, and [?] markers, then export."""
     blocks_dir = workspace / "blocks"
     polished_dir = workspace / "polished"
     review_dir = workspace / "review"
@@ -127,7 +141,6 @@ def run_export(
             missing_finals.append(block_id)
             continue
 
-        # Explicit approval required (--allow-unresolved waives ONLY [?] markers)
         approved_val = manifest.approved_blocks.get(block_id)
         is_approved = approved_val is not None and (
             not block.content_hash or approved_val == block.content_hash
@@ -135,39 +148,42 @@ def run_export(
         if not is_approved:
             unapproved.append(block_id)
 
-        # Collect actual provenance recorded at generation time
-        blk_prim: set[str] = set()
-        blk_sec: set[str] = set()
-        for u in block.utterances:
-            if u.model:
-                label = f"{u.model}@{u.model_revision}" if u.model_revision else u.model
-                blk_prim.add(label)
-                asr_primary_models.add(label)
-            if u.secondary_model:
-                slabel = (
-                    f"{u.secondary_model} ({u.secondary_backend})"
-                    if u.secondary_backend
-                    else u.secondary_model
-                )
-                blk_sec.add(slabel)
-                asr_secondary_models.add(slabel)
+        # Prefer provenance snapshotted with the final/seed over mutable latest draft QA
+        seed_info = manifest.review_seeds.get(block_id, {})
+        blk_prim: set[str] = set(seed_info.get("asr_primary_models") or [])
+        blk_sec: set[str] = set(seed_info.get("asr_secondary_models") or [])
+        blk_llm = str(seed_info.get("llm_model") or "")
 
-        blk_llm = ""
-        qa_path = polished_dir / f"{block_id}.qa.json"
-        if qa_path.exists():
-            try:
-                qa = QAReport.model_validate_json(qa_path.read_text(encoding="utf-8"))
-                if qa.model:
-                    blk_llm = qa.model
-                    llm_models.add(qa.model)
-                for pm in qa.asr_primary_models:
-                    blk_prim.add(pm)
-                    asr_primary_models.add(pm)
-                for sm in qa.asr_secondary_models:
-                    blk_sec.add(sm)
-                    asr_secondary_models.add(sm)
-            except ValueError:
-                pass
+        if not blk_prim or not blk_llm:
+            for u in block.utterances:
+                if u.model and not seed_info.get("asr_primary_models"):
+                    label = f"{u.model}@{u.model_revision}" if u.model_revision else u.model
+                    blk_prim.add(label)
+                if u.secondary_model and not seed_info.get("asr_secondary_models"):
+                    slabel = (
+                        f"{u.secondary_model} ({u.secondary_backend})"
+                        if u.secondary_backend
+                        else u.secondary_model
+                    )
+                    blk_sec.add(slabel)
+
+            qa_path = polished_dir / f"{block_id}.qa.json"
+            if qa_path.exists():
+                try:
+                    qa = QAReport.model_validate_json(qa_path.read_text(encoding="utf-8"))
+                    if not blk_llm and qa.model:
+                        blk_llm = qa.model
+                    if not seed_info.get("asr_primary_models"):
+                        blk_prim.update(qa.asr_primary_models)
+                    if not seed_info.get("asr_secondary_models"):
+                        blk_sec.update(qa.asr_secondary_models)
+                except ValueError:
+                    pass
+
+        asr_primary_models.update(blk_prim)
+        asr_secondary_models.update(blk_sec)
+        if blk_llm:
+            llm_models.add(blk_llm)
 
         per_block_provenance.append(
             {
@@ -217,6 +233,16 @@ def run_export(
 
     reader_body = "\n\n".join(_strip_anchors_for_reader(txt) for _, txt in reviewed_texts)
     reader_doc = f"# {cfg.project.name}\n\n{reader_body}\n"
+
+    if export_docx:
+        ext_urls = scan_external_resources(reader_doc)
+        if ext_urls:
+            raise ExportValidationError(
+                "Refusing DOCX export because reviewed Markdown references external remote resource(s): "
+                + ", ".join(ext_urls[:10])
+                + ". Remove external URLs to keep processing strictly local."
+            )
+
     reader_path = exports_dir / "livshistorie_samlet.md"
     atomic_write_text(reader_path, reader_doc)
 
@@ -255,7 +281,10 @@ def run_export(
                 "pandoc not found on PATH. Install on Linux Mint with: sudo apt-get install -y pandoc"
             )
         docx_path = exports_dir / "livshistorie_samlet.docx"
-        subprocess.run([pandoc_bin, str(reader_path), "-o", str(docx_path)], check=True)
+        subprocess.run(
+            [pandoc_bin, "--from=markdown-raw_html", str(reader_path), "-o", str(docx_path)],
+            check=True,
+        )
 
     return {
         "reader_md": reader_path,

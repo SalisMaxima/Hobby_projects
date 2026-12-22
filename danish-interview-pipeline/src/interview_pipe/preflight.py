@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import urllib.error
@@ -10,10 +11,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Literal
 
-from .config import load_manifest, update_manifest
-from .models import PipelineConfig
+from .config import update_manifest
+from .models import Manifest, PipelineConfig
 from .net import local_urlopen, validate_loopback_url
 from .utils import sha256_file
+
+_CUDA_INDEX_RE = re.compile(r"^cuda(?::(\d+))?$", flags=re.IGNORECASE)
 
 
 class PreflightError(RuntimeError):
@@ -32,7 +35,7 @@ def check_binary(name: str) -> str:
 
 
 def verify_source_audio(workspace: Path, cfg: PipelineConfig) -> tuple[Path, str]:
-    """Confirm source audio exists and verify or record its SHA-256 in manifest.json."""
+    """Confirm source audio exists and verify/record its SHA-256 under the manifest lock."""
     source_path = Path(cfg.audio.source_file)
     if not source_path.is_absolute():
         source_path = workspace / source_path
@@ -43,21 +46,28 @@ def verify_source_audio(workspace: Path, cfg: PipelineConfig) -> tuple[Path, str
         )
 
     digest = sha256_file(source_path)
-    manifest = load_manifest(workspace)
-    if manifest.source_sha256 and manifest.source_sha256 != digest:
-        raise PreflightError(
-            f"Source audio SHA-256 mismatch for {source_path}!\n"
-            f"  manifest: {manifest.source_sha256}\n"
-            f"  actual:   {digest}\n"
-            "Original recordings must remain immutable. Use a new workspace for a different recording."
-        )
 
-    def _record(m: Any) -> None:
+    def _check_and_record(m: Manifest) -> None:
+        if m.source_sha256 and m.source_sha256 != digest:
+            raise PreflightError(
+                f"Source audio SHA-256 mismatch for {source_path}!\n"
+                f"  manifest: {m.source_sha256}\n"
+                f"  actual:   {digest}\n"
+                "Original recordings must remain immutable. Use a new workspace for a different recording."
+            )
         m.source_file = str(cfg.audio.source_file)
         m.source_sha256 = digest
 
-    update_manifest(workspace, _record)
+    update_manifest(workspace, _check_and_record)
     return source_path, digest
+
+
+def parse_cuda_device_index(device: str) -> int | None:
+    """Return GPU index for 'cuda' (0) or 'cuda:N' (N), or None for non-CUDA devices."""
+    match = _CUDA_INDEX_RE.match(device.strip())
+    if not match:
+        return None
+    return int(match.group(1)) if match.group(1) is not None else 0
 
 
 def query_gpu_vram_mib() -> list[dict[str, Any]]:
@@ -94,7 +104,10 @@ def query_gpu_vram_mib() -> list[dict[str, Any]]:
     return gpus
 
 
-def unload_ollama_models(ollama_base: str = "http://127.0.0.1:11434", timeout_s: int = 10) -> list[str]:
+def unload_ollama_models(
+    ollama_base: str = "http://127.0.0.1:11434",
+    timeout_s: int = 10,
+) -> list[str]:
     """Unload any models currently held resident in VRAM by local Ollama.
 
     Returns the list of unloaded model names. Quietly returns [] if Ollama is unreachable.
@@ -124,29 +137,49 @@ def unload_ollama_models(ollama_base: str = "http://127.0.0.1:11434", timeout_s:
     return unloaded
 
 
-def ensure_asr_gpu_ready(cfg: PipelineConfig) -> dict[str, Any]:
-    """Always unload resident Ollama models (if enabled) and independently verify free VRAM."""
+def ensure_gpu_ready(
+    cfg: PipelineConfig,
+    device: str,
+    min_free_vram_mib: int,
+) -> dict[str, Any]:
+    """Unload resident Ollama models (if configured) and verify free VRAM on the selected GPU."""
     info: dict[str, Any] = {"ollama_unloaded": [], "gpus": []}
+    gpu_idx = parse_cuda_device_index(device)
+    if gpu_idx is None:
+        return info
+
     if cfg.llm.auto_unload_ollama_before_asr:
         info["ollama_unloaded"] = unload_ollama_models(cfg.llm.ollama_base_url)
 
     gpus = query_gpu_vram_mib()
     info["gpus"] = gpus
 
-    if cfg.asr.primary.device == "cuda":
-        if not gpus:
-            raise PreflightError(
-                "No NVIDIA GPU detected via nvidia-smi while asr.primary.device='cuda'."
-            )
-        min_vram = cfg.asr.primary.min_free_vram_mib
-        free_mib = gpus[0]["free_mib"]
-        if free_mib < min_vram:
-            raise PreflightError(
-                f"Insufficient free GPU VRAM on {gpus[0]['name']}: "
-                f"{free_mib} MiB free < {min_vram} MiB required. "
-                "Stop llama-server or run `ollama stop <model>` before starting ASR."
-            )
+    if not gpus:
+        raise PreflightError(
+            f"No NVIDIA GPU detected via nvidia-smi while requesting device={device!r}."
+        )
+    if gpu_idx >= len(gpus):
+        raise PreflightError(
+            f"Requested CUDA device index {gpu_idx} ({device!r}), but only {len(gpus)} GPU(s) detected."
+        )
+    selected = gpus[gpu_idx]
+    free_mib = selected["free_mib"]
+    if free_mib < min_free_vram_mib:
+        raise PreflightError(
+            f"Insufficient free GPU VRAM on {selected['name']} (cuda:{gpu_idx}): "
+            f"{free_mib} MiB free < {min_free_vram_mib} MiB required. "
+            "Stop llama-server or run `ollama stop <model>` before starting this GPU stage."
+        )
     return info
+
+
+def ensure_asr_gpu_ready(cfg: PipelineConfig) -> dict[str, Any]:
+    """Ensure the primary ASR CUDA device has required VRAM headroom."""
+    return ensure_gpu_ready(
+        cfg,
+        device=cfg.asr.primary.device,
+        min_free_vram_mib=cfg.asr.primary.min_free_vram_mib,
+    )
 
 
 def check_llm_endpoint(cfg: PipelineConfig, timeout_s: int = 10) -> list[str]:

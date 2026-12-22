@@ -13,6 +13,7 @@ import soundfile as sf
 
 from .audio import SAMPLE_RATE
 from .config import load_manifest, update_manifest
+from .diarize import compute_diarization_settings_fingerprint
 from .models import PipelineConfig, Utterance, is_local_model_path
 from .preflight import ensure_asr_gpu_ready
 from .utils import (
@@ -62,6 +63,7 @@ def _compute_asr_fingerprint(
         "audio_channel": curr.audio_channel,
         "start_ms": curr.start_ms,
         "end_ms": curr.end_ms,
+        "forced_split": curr.forced_split,
         "speaker": curr.speaker,
         "model": cfg.asr.primary.model,
         "revision": cfg.asr.primary.revision if not is_local_model_path(cfg.asr.primary.model) else "local",
@@ -69,32 +71,45 @@ def _compute_asr_fingerprint(
         "language": cfg.project.language,
         "use_prev_prompt": cfg.asr.primary.use_prev_prompt,
         "max_prompt_gap_ms": cfg.asr.primary.max_prompt_gap_ms,
+        "repetition_trim_ms": cfg.asr.primary.repetition_trim_ms,
         "prev_prompt": prev_prompt or "",
     }
     return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
 def _select_input_utterances(workspace: Path, cfg: PipelineConfig) -> list[Utterance]:
-    """Select the authoritative utterance list for the current configuration and preprocess run."""
+    """Select the authoritative utterance list validated against preprocess & diarization state."""
     manifest = load_manifest(workspace)
     preprocess_fp = manifest.stages.get("preprocess", {}).get("fingerprint", "")
 
     if cfg.diarization.enabled and not cfg.audio.stereo_speaker_split:
         diar_path = workspace / "work" / "diarized_utterances.jsonl"
-        diar_fp = manifest.stages.get("diarize", {}).get("preprocess_fingerprint", "")
+        diar_meta = manifest.stages.get("diarize", {})
         if not diar_path.exists():
             raise RuntimeError(
                 f"Diarization is enabled but {diar_path} is missing. "
                 "Run `interview-pipe diarize` (or set diarization.enabled: false in config.yaml)."
             )
+        if diar_meta.get("enabled") is not True:
+            raise RuntimeError(
+                "Diarization is enabled in config.yaml, but the existing diarization artifact "
+                "was created with diarization disabled. Re-run `interview-pipe diarize`."
+            )
+        diar_fp = diar_meta.get("preprocess_fingerprint", "")
         if preprocess_fp and diar_fp != preprocess_fp:
             raise RuntimeError(
                 "Diarization output is stale relative to the latest preprocessing run. "
                 "Re-run `interview-pipe diarize` (or set diarization.enabled: false in config.yaml)."
             )
+        expected_settings_fp = compute_diarization_settings_fingerprint(cfg)
+        recorded_settings_fp = diar_meta.get("settings_fingerprint", "")
+        if recorded_settings_fp != expected_settings_fp:
+            raise RuntimeError(
+                "Diarization output does not match current diarization settings (e.g., speaker_map). "
+                "Re-run `interview-pipe diarize`."
+            )
         return [Utterance.model_validate(r) for r in read_jsonl_resumable(diar_path)[0]]
 
-    # Diarization disabled or stereo split already assigned speakers -> always read VAD output
     vad_path = workspace / "work" / "vad_utterances.jsonl"
     if not vad_path.exists():
         raise FileNotFoundError(
@@ -137,7 +152,7 @@ def _slice_audio(
 
 
 def _load_edda_transcriber(cfg: PipelineConfig) -> tuple[TranscriberFn, Callable[[], None]]:
-    """Load edda-v0.2-duo from a pinned revision or local snapshot."""
+    """Load edda-v0.2-duo from a pinned revision or expanded local snapshot path."""
     try:
         import torch
         from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
@@ -149,7 +164,9 @@ def _load_edda_transcriber(cfg: PipelineConfig) -> tuple[TranscriberFn, Callable
     repo = cfg.asr.primary.model
     is_local = is_local_model_path(repo)
     load_kwargs: dict[str, Any] = {"local_files_only": cfg.asr.primary.local_files_only}
-    if not is_local:
+    if is_local:
+        repo = str(Path(repo).expanduser().resolve())
+    else:
         load_kwargs["revision"] = cfg.asr.primary.revision
 
     dtype = getattr(torch, cfg.asr.primary.dtype, torch.float16)
@@ -217,7 +234,6 @@ def transcribe_utterances_edda(
             wav_hash_cache[p] = sha256_file(p)
         return p, wav_hash_cache[p]
 
-    # Validate existing entries sequentially so changed prompts/bounds invalidate downstream rows
     valid_prefix: list[Utterance] = []
     valid_ids: set[str] = set()
     prev_valid: Utterance | None = None
@@ -235,7 +251,7 @@ def transcribe_utterances_edda(
         )
         expected_fp = _compute_asr_fingerprint(curr, wav_sha, cfg, prompt)
         cached = existing_map.get(curr.utt_id)
-        if cached and cached.asr_fingerprint == expected_fp:
+        if cached and cached.text.strip() and cached.asr_fingerprint == expected_fp:
             valid_prefix.append(cached)
             valid_ids.add(curr.utt_id)
             prev_valid = cached
@@ -281,14 +297,30 @@ def transcribe_utterances_edda(
             text = active_fn(audio_slice, prompt).strip()
             warnings = list(curr.warnings)
 
+            if not text:
+                # Retry once without prompt before rejecting empty speech utterance
+                text = active_fn(audio_slice, None).strip()
+                if not text:
+                    raise RuntimeError(
+                        f"Empty ASR transcription returned for {curr.utt_id} "
+                        f"[{curr.start_ms}..{curr.end_ms} ms]; refusing to cache empty speech."
+                    )
+
             if detect_repetition_loop(text):
-                trimmed_slice = _slice_audio(
+                # Preserve full audio slice when retrying forced_split utterances
+                retry_trim = 0 if curr.forced_split else cfg.asr.primary.repetition_trim_ms
+                retry_slice = _slice_audio(
                     wav_path,
                     curr.start_ms,
                     curr.end_ms,
-                    trim_ms=cfg.asr.primary.repetition_trim_ms,
+                    trim_ms=retry_trim,
                 )
-                retry_text = active_fn(trimmed_slice, None).strip()
+                retry_text = active_fn(retry_slice, None).strip()
+                if not retry_text:
+                    raise RuntimeError(
+                        f"Empty ASR transcription returned on repetition retry for {curr.utt_id} "
+                        f"[{curr.start_ms}..{curr.end_ms} ms]; refusing to cache empty speech."
+                    )
                 if detect_repetition_loop(retry_text):
                     warnings.append("repetition_detected")
                     text = retry_text

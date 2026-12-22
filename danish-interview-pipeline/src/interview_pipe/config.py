@@ -24,28 +24,33 @@ WORKSPACE_DIRS = (
     "exports",
 )
 
-WORKSPACE_GITIGNORE = """\
-# Private interview recordings and transcripts – never commit!
-audio/
-work/
-asr/
-blocks/
-polished/
-review/
-exports/
-manifest.json
-.manifest.lock
-config.yaml
-prompts/glossary.yaml
-prompts/few_shot.yaml
-*.wav
-*.mp3
-*.m4a
-*.flac
-*.ogg
-*.opus
-*.gguf
-"""
+REQUIRED_GITIGNORE_RULES: tuple[str, ...] = (
+    "audio/",
+    "work/",
+    "asr/",
+    "blocks/",
+    "polished/",
+    "review/",
+    "exports/",
+    "manifest.json",
+    ".manifest.lock",
+    "config.yaml",
+    "prompts/glossary.yaml",
+    "prompts/few_shot.yaml",
+    "*.wav",
+    "*.mp3",
+    "*.m4a",
+    "*.flac",
+    "*.ogg",
+    "*.opus",
+    "*.gguf",
+)
+
+WORKSPACE_GITIGNORE = (
+    "# Private interview recordings and transcripts – never commit!\n"
+    + "\n".join(REQUIRED_GITIGNORE_RULES)
+    + "\n"
+)
 
 
 def _read_template(filename: str) -> str:
@@ -64,6 +69,32 @@ def _manifest_lock(workspace: Path) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _ensure_gitignore_rules(gitignore_path: Path) -> bool:
+    """Create .gitignore or append any missing private-data rules while preserving existing lines."""
+    if not gitignore_path.exists():
+        atomic_write_text(gitignore_path, WORKSPACE_GITIGNORE)
+        return True
+
+    existing_text = gitignore_path.read_text(encoding="utf-8")
+    existing_rules = {
+        line.strip()
+        for line in existing_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    missing = [rule for rule in REQUIRED_GITIGNORE_RULES if rule not in existing_rules]
+    if not missing:
+        return False
+
+    separator = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+    addition = (
+        f"{separator}\n# Added by interview-pipe (private interview data)\n"
+        + "\n".join(missing)
+        + "\n"
+    )
+    atomic_write_text(gitignore_path, existing_text + addition)
+    return True
 
 
 def load_config(workspace: Path) -> PipelineConfig:
@@ -105,15 +136,18 @@ def update_manifest(workspace: Path, mutator: Callable[[Manifest], None]) -> Man
 
 
 def init_workspace(target_dir: Path) -> list[Path]:
-    """Scaffold an interview workspace without overwriting existing user files."""
+    """Scaffold an interview workspace and ensure private-data .gitignore rules exist."""
     target_dir = target_dir.expanduser().resolve()
     created: list[Path] = []
 
     for rel in WORKSPACE_DIRS:
         (target_dir / rel).mkdir(parents=True, exist_ok=True)
 
+    gitignore_path = target_dir / ".gitignore"
+    if _ensure_gitignore_rules(gitignore_path):
+        created.append(gitignore_path)
+
     templates: dict[str, str] = {
-        ".gitignore": WORKSPACE_GITIGNORE,
         "config.yaml": _read_template("config.example.yaml"),
         "prompts/system_danish.txt": _read_template("system_danish.txt"),
         "prompts/glossary.yaml": _read_template("glossary.example.yaml"),

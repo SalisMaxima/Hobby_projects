@@ -38,14 +38,19 @@ from .utils import (
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _THINK_OPEN_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
+_THINK_ORPHAN_CLOSE_RE = re.compile(r"^.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _YEAR_RE = re.compile(r"\b(?:18|19|20)\d{2}\b")
 _ANCHOR_RE = re.compile(r"<!--\s*((?:\d+:)?\d{2}:\d{2})\s*-->")
 _MD_SPEAKER_LABEL_RE = re.compile(
     r"(?m)^(?:\s*<!--\s*(?:\d+:)?\d{2}:\d{2}\s*-->\s*)?\*\*[^*\n:]{1,40}:\*\*\s*"
 )
-_RAW_PREFIX_RE = re.compile(
-    r"^(?:\s*(?:<!--\s*(?:\d+:)?\d{2}:\d{2}\s*-->|\[\s*(?:\d+:)?\d{2}:\d{2}\s*\])\s*)*"
-    r"(?:\*\*[^*\n:]{1,40}:\*\*|[A-Za-zÆØÅæøå][A-Za-zÆØÅæøå0-9 _.-]{0,30}:)?\s*"
+# Plain "Name:" stripped ONLY after a raw [MM:SS] timestamp prefix
+_RAW_TS_SPEAKER_RE = re.compile(
+    r"^\s*\[\s*(?:\d+:)?\d{2}:\d{2}\s*\]\s*(?:[A-Za-zÆØÅæøå][A-Za-zÆØÅæøå0-9 _.-]{0,30}:\s*)?"
+)
+# Markdown lines strip ONLY <!-- MM:SS --> comments and bold **Name:** labels (never plain narrative colons)
+_MD_PREFIX_RE = re.compile(
+    r"^(?:\s*<!--\s*(?:\d+:)?\d{2}:\d{2}\s*-->\s*)*(?:\*\*[^*\n:]{1,40}:\*\*\s*)?"
 )
 
 LlmCallFn = Callable[[str, str, float], str]
@@ -101,15 +106,15 @@ def compute_prompt_hash(
 def compute_request_hash(
     prompt_hash: str,
     block_content_hash: str,
-    prev_context: str,
+    rendered_user_prompt: str,
     llm_cfg: LlmConfig,
 ) -> str:
-    """Fingerprint the exact effective LLM request (prompt + block + prev_context + settings)."""
+    """Fingerprint the exact effective LLM request including rendered user prompt and settings."""
     payload = json.dumps(
         {
             "prompt_hash": prompt_hash,
             "block_content_hash": block_content_hash,
-            "prev_context": prev_context.strip(),
+            "user_prompt": rendered_user_prompt,
             "model": llm_cfg.model,
             "temperature": llm_cfg.temperature,
             "top_p": llm_cfg.top_p,
@@ -194,13 +199,42 @@ def render_user_prompt(
     return "\n\n".join(sections)
 
 
+def compute_block_effective_request_hash(
+    block: Block,
+    prev_polished_md: str,
+    prompt_hash: str,
+    cfg: PipelineConfig,
+) -> tuple[str, str, str]:
+    """Return (prev_context, rendered_user_prompt, request_hash) shared by polish and status."""
+    prev_ctx = (
+        _extract_prev_polished_tail(prev_polished_md)
+        if prev_polished_md
+        else block.prev_context_raw
+    )
+    user_msg = render_user_prompt(
+        block,
+        prev_context=prev_ctx,
+        disagreement_threshold=cfg.asr.secondary.disagreement_threshold,
+    )
+    req_hash = compute_request_hash(
+        prompt_hash=prompt_hash,
+        block_content_hash=block.content_hash,
+        rendered_user_prompt=user_msg,
+        llm_cfg=cfg.llm,
+    )
+    return prev_ctx, user_msg, req_hash
+
+
 def strip_thinking_tags(text: str) -> tuple[str, bool]:
-    """Strip any leaked <think>...</think> blocks emitted by Qwen3.5."""
+    """Strip leaked <think>...</think>, unclosed <think>..., or orphan ...</think> prefixes."""
     leaked = False
     cleaned = text
     if _THINK_BLOCK_RE.search(cleaned):
         leaked = True
         cleaned = _THINK_BLOCK_RE.sub("", cleaned)
+    if _THINK_ORPHAN_CLOSE_RE.search(cleaned):
+        leaked = True
+        cleaned = _THINK_ORPHAN_CLOSE_RE.sub("", cleaned)
     if _THINK_OPEN_RE.search(cleaned):
         leaked = True
         cleaned = _THINK_OPEN_RE.sub("", cleaned)
@@ -214,36 +248,44 @@ def count_spoken_words(polished_md: str) -> int:
 
 
 def _strip_prefixes_for_bleed(text: str) -> str:
-    """Strip timestamp comments, [MM:SS] markers, and speaker labels before sentence compare."""
-    lines = [_RAW_PREFIX_RE.sub("", ln).strip() for ln in text.splitlines() if ln.strip()]
-    return " ".join(lines).strip()
+    """Strip timestamp/speaker prefixes without stripping plain narrative colons."""
+    cleaned_lines: list[str] = []
+    for ln in text.splitlines():
+        if not ln.strip():
+            continue
+        if _RAW_TS_SPEAKER_RE.match(ln):
+            cleaned_lines.append(_RAW_TS_SPEAKER_RE.sub("", ln).strip())
+        else:
+            cleaned_lines.append(_MD_PREFIX_RE.sub("", ln).strip())
+    return " ".join(c for c in cleaned_lines if c).strip()
 
 
-def _extract_last_sentence(text: str) -> str:
+def _split_sentences(text: str) -> list[str]:
     cleaned = _strip_prefixes_for_bleed(text)
     if not cleaned:
-        return ""
-    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", cleaned) if p.strip()]
-    return parts[-1] if parts else cleaned
-
-
-def _extract_first_sentence(text: str) -> str:
-    cleaned = _strip_prefixes_for_bleed(text)
-    if not cleaned:
-        return ""
-    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", cleaned) if p.strip()]
-    return parts[0] if parts else cleaned
+        return []
+    return [p.strip() for p in re.split(r"(?<=[.!?])\s+", cleaned) if p.strip()]
 
 
 def _detect_context_bleed(prev_context: str, polished_md: str) -> bool:
+    """Check whether the opening polished sentence repeats ANY sentence from prev_context."""
     if not prev_context.strip() or not polished_md.strip():
         return False
-    prev_toks = tokenize_normalized(_extract_last_sentence(prev_context))
-    first_toks = tokenize_normalized(_extract_first_sentence(polished_md))
-    if len(prev_toks) < 6 or len(first_toks) < 6:
+    prev_sentences = _split_sentences(prev_context)
+    pol_sentences = _split_sentences(polished_md)
+    if not prev_sentences or not pol_sentences:
         return False
-    prefix = prev_toks[:8]
-    return first_toks[: len(prefix)] == prefix
+    first_toks = tokenize_normalized(pol_sentences[0])
+    if len(first_toks) < 6:
+        return False
+    for ctx_sent in prev_sentences:
+        ctx_toks = tokenize_normalized(ctx_sent)
+        if len(ctx_toks) < 6:
+            continue
+        prefix = ctx_toks[:8]
+        if first_toks[: len(prefix)] == prefix:
+            return True
+    return False
 
 
 def _check_anchors(block: Block, polished_md: str) -> tuple[bool, list[str]]:
@@ -495,11 +537,7 @@ def is_final_protected(
     block_id: str,
     block_content_hash: str,
 ) -> bool:
-    """Return True if review/<block_id>_final.md is approved or edited by a human.
-
-    An untouched copy seeded by review-pack (matching manifest.review_seeds[block_id]['seed_sha256'])
-    is NOT protected and can safely be refreshed when --repolish-stale regenerates its draft.
-    """
+    """Return True if review/<block_id>_final.md is approved or edited by a human."""
     approved_hash = manifest.approved_blocks.get(block_id)
     if approved_hash is not None and (not block_content_hash or approved_hash == block_content_hash):
         return True
@@ -510,7 +548,6 @@ def is_final_protected(
 
     seed_info = manifest.review_seeds.get(block_id)
     if not seed_info or not seed_info.get("seed_sha256"):
-        # Unknown provenance -> conservatively treat as human-edited
         return True
 
     current_sha = sha256_text(final_path.read_text(encoding="utf-8"))
@@ -518,11 +555,20 @@ def is_final_protected(
 
 
 def _extract_prev_polished_tail(prev_md: str, max_sentences: int = 3) -> str:
-    clean = _strip_prefixes_for_bleed(prev_md)
-    if not clean:
-        return ""
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    sentences = _split_sentences(prev_md)
     return " ".join(sentences[-max_sentences:])
+
+
+def _normalize_target_block(target_block: str, available_ids: list[str]) -> str:
+    candidate = target_block.strip()
+    if candidate.isdigit():
+        candidate = f"block_{int(candidate):03d}"
+    if candidate not in available_ids:
+        raise ValueError(
+            f"Unknown block ID {target_block!r}. "
+            f"Available blocks: {', '.join(available_ids)}"
+        )
+    return candidate
 
 
 def run_polish(
@@ -532,13 +578,18 @@ def run_polish(
     target_block: str | None = None,
     llm_call_fn: LlmCallFn | None = None,
 ) -> list[QAReport]:
-    """Polish blocks locally, track effective request/draft hashes, and refresh untouched seeds."""
+    """Polish blocks locally, validate target IDs, re-eval cached QA, and lock seed refreshes."""
     blocks_dir = workspace / "blocks"
     block_files = sorted(blocks_dir.glob("block_*.json"))
     if not block_files:
         raise FileNotFoundError(
             f"No block JSON files found in {blocks_dir}. Run `interview-pipe transcribe` first."
         )
+
+    available_ids = [p.stem for p in block_files]
+    resolved_target: str | None = None
+    if target_block is not None:
+        resolved_target = _normalize_target_block(target_block, available_ids)
 
     base_prompt = load_system_prompt(workspace)
     glossary = load_glossary(workspace)
@@ -570,21 +621,16 @@ def run_polish(
         out_qa = polished_dir / f"{block.block_id}.qa.json"
         reviewed_md = review_dir / f"{block.block_id}_final.md"
 
-        if target_block and block.block_id != target_block:
+        if resolved_target and block.block_id != resolved_target:
             if out_md.exists():
                 prev_polished_md = out_md.read_text(encoding="utf-8")
             continue
 
-        prev_ctx = (
-            _extract_prev_polished_tail(prev_polished_md)
-            if prev_polished_md
-            else block.prev_context_raw
-        )
-        expected_req_hash = compute_request_hash(
+        prev_ctx, user_msg, expected_req_hash = compute_block_effective_request_hash(
+            block=block,
+            prev_polished_md=prev_polished_md,
             prompt_hash=prompt_hash,
-            block_content_hash=block.content_hash,
-            prev_context=prev_ctx,
-            llm_cfg=cfg.llm,
+            cfg=cfg,
         )
 
         existing_qa: QAReport | None = None
@@ -594,13 +640,13 @@ def run_polish(
             try:
                 existing_md_text = out_md.read_text(encoding="utf-8")
                 existing_qa = QAReport.model_validate_json(out_qa.read_text(encoding="utf-8"))
+                # Never skip when draft_sha256 is empty or mismatched
                 draft_sha_matches = (
-                    not existing_qa.draft_sha256
-                    or existing_qa.draft_sha256 == sha256_text(existing_md_text)
+                    bool(existing_qa.draft_sha256)
+                    and existing_qa.draft_sha256 == sha256_text(existing_md_text)
                 )
                 block_hash_matches = (
                     not block.content_hash
-                    or not existing_qa.block_content_hash
                     or existing_qa.block_content_hash == block.content_hash
                 )
                 draft_ok = draft_sha_matches and block_hash_matches
@@ -609,26 +655,35 @@ def run_polish(
                 draft_ok = False
 
         manifest = load_manifest(workspace)
-        is_explicit = target_block == block.block_id
-        if not is_explicit and draft_ok and existing_qa is not None:
-            if not repolish_stale:
-                reports.append(existing_qa)
-                prev_polished_md = existing_md_text
-                continue
-            if is_final_protected(workspace, manifest, block.block_id, block.content_hash):
-                reports.append(existing_qa)
-                prev_polished_md = existing_md_text
-                continue
-            if existing_qa.request_hash == expected_req_hash:
-                reports.append(existing_qa)
-                prev_polished_md = existing_md_text
-                continue
-
-        user_msg = render_user_prompt(
-            block,
-            prev_context=prev_ctx,
-            disagreement_threshold=cfg.asr.secondary.disagreement_threshold,
+        is_explicit = resolved_target == block.block_id
+        should_reuse = (
+            not is_explicit
+            and draft_ok
+            and existing_qa is not None
+            and (
+                not repolish_stale
+                or is_final_protected(workspace, manifest, block.block_id, block.content_hash)
+                or existing_qa.request_hash == expected_req_hash
+            )
         )
+        if should_reuse and existing_qa is not None:
+            # Re-evaluate QA under current cfg.qa so changed thresholds take effect immediately
+            refreshed_qa = evaluate_qa(
+                block=block,
+                polished_md=existing_md_text.strip(),
+                prev_context=prev_ctx,
+                prompt_hash=existing_qa.prompt_hash,
+                model_id=existing_qa.model,
+                qa_cfg=cfg.qa,
+                thinking_leaked=existing_qa.thinking_leaked,
+                request_hash=existing_qa.request_hash,
+                draft_sha256=existing_qa.draft_sha256,
+            )
+            if refreshed_qa.model_dump() != existing_qa.model_dump():
+                atomic_write_json(out_qa, refreshed_qa.model_dump())
+            reports.append(refreshed_qa)
+            prev_polished_md = existing_md_text
+            continue
 
         raw_out = call_fn(system_msg, user_msg, 0.0)
         cleaned_md, leaked = strip_thinking_tags(raw_out)
@@ -670,27 +725,41 @@ def run_polish(
         atomic_write_text(out_md, final_md_text)
         atomic_write_json(out_qa, report.model_dump())
 
-        # Refresh untouched seeded _final.md copy if present and NOT protected
-        if reviewed_md.exists() and not is_final_protected(
-            workspace, manifest, block.block_id, block.content_hash
-        ):
-            atomic_write_text(reviewed_md, final_md_text)
+        # Re-check approval & seed identity, replace final, and record provenance under ONE lock
+        def _refresh_if_untouched(
+            m: Manifest,
+            bid: str = block.block_id,
+            bhash: str = block.content_hash,
+            rev_path: Path = reviewed_md,
+            new_text: str = final_md_text,
+            new_sha: str = draft_sha,
+            rep: QAReport = report,
+        ) -> None:
+            if not rev_path.exists():
+                return
+            if is_final_protected(workspace, m, bid, bhash):
+                return
+            atomic_write_text(rev_path, new_text)
+            m.review_seeds[bid] = {
+                "seed_sha256": new_sha,
+                "block_content_hash": bhash,
+                "llm_model": rep.model,
+                "asr_primary_models": rep.asr_primary_models,
+                "asr_secondary_models": rep.asr_secondary_models,
+            }
 
-            def _update_seed(m: Manifest, bid: str = block.block_id, sha: str = draft_sha, bhash: str = block.content_hash) -> None:
-                m.review_seeds[bid] = {"seed_sha256": sha, "block_content_hash": bhash}
-
-            update_manifest(workspace, _update_seed)
-
+        update_manifest(workspace, _refresh_if_untouched)
         reports.append(report)
         prev_polished_md = cleaned_md
 
-    def _record(m: Manifest) -> None:
-        m.stages["polish"] = {
-            "model": cfg.llm.model,
-            "prompt_hash": prompt_hash,
-            "blocks_processed": len(reports),
-            "qa_flagged": sum(1 for r in reports if not r.passed),
-        }
+    if resolved_target is None:
+        def _record(m: Manifest) -> None:
+            m.stages["polish"] = {
+                "model": cfg.llm.model,
+                "prompt_hash": prompt_hash,
+                "blocks_processed": len(reports),
+                "qa_flagged": sum(1 for r in reports if not r.passed),
+            }
 
-    update_manifest(workspace, _record)
+        update_manifest(workspace, _record)
     return reports

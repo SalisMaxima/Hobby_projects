@@ -51,7 +51,8 @@ asr:
   secondary:
     enabled: false
     backend: "gguf" # gguf | onnx | nemo
-    model: "KlangAI/pianissimo-da-gguf"
+    # Leave empty for backend default (KlangAI/pianissimo-da-onnx or KlangAI/pianissimo-da)
+    model: ""
     gguf_path: ""
     transcribe_cli: "transcribe-cli"
     disagreement_threshold: 0.85

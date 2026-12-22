@@ -283,3 +283,109 @@ def test_prompt_hash_changes_on_glossary_edit() -> None:
         "m1",
     )
     assert h1 != h2
+
+
+def test_orphan_closing_think_tag_stripped_and_flagged() -> None:
+    cleaned, leaked = strip_thinking_tags("Her er min ræsonnering.</think>\n\n<!-- 00:12 --> **Far:** Hej.")
+    assert leaked is True
+    assert "ræsonnering" not in cleaned
+    assert cleaned.startswith("<!-- 00:12 -->")
+
+
+def test_narrative_colon_preserved_and_all_context_sentences_checked() -> None:
+    from interview_pipe.polish import _strip_prefixes_for_bleed
+
+    assert (
+        _strip_prefixes_for_bleed("<!-- 03:10 --> Han sagde det sådan: Vi tager hjem.")
+        == "Han sagde det sådan: Vi tager hjem."
+    )
+    assert _strip_prefixes_for_bleed("[03:10] Far: Vi tager hjem.") == "Vi tager hjem."
+
+    blk = _sample_block("Og så flyttede vi til Odense i 1972.", secondary_text=None, agreement_score=None)
+    # Bleed copies the FIRST sentence of a 3-sentence context (not just the last sentence)
+    prev = (
+        "Vi boede på en lille gård ved Kolding i mange år. "
+        "Der var altid travlt om sommeren. "
+        "Det glemmer jeg aldrig."
+    )
+    report = evaluate_qa(
+        block=blk,
+        polished_md="<!-- 00:12 --> Vi boede på en lille gård ved Kolding i mange år. Så flyttede vi til Odense i 1972.",
+        prev_context=prev,
+        prompt_hash="abc",
+        model_id="munin",
+        qa_cfg=QaConfig(min_word_ratio=0.5, max_word_ratio=2.0),
+    )
+    assert report.context_bleed is True
+
+
+def test_polish_unknown_block_bare_id_threshold_hash_and_qa_reeval(tmp_path: Path) -> None:
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    b0 = _sample_block("Jeg blev født i 1954 i Vester Nebel.", secondary_text="Jeg blev født i 1954 i Vester Næbel.", agreement_score=0.75)
+    atomic_write_json(tmp_path / "blocks" / "block_000.json", b0.model_dump())
+
+    with pytest.raises(ValueError, match="Unknown block ID"):
+        run_polish(tmp_path, cfg, target_block="block_999", llm_call_fn=lambda s, u, f: "x")
+
+    # Bare numeric ID "000" resolves to "block_000"
+    reps = run_polish(tmp_path, cfg, target_block="000", llm_call_fn=lambda s, u, f: "<!-- 00:12 --> Jeg blev født i Vester Nebel.")
+    assert reps[0].block_id == "block_000"
+    assert "dropped_year" in reps[0].flags
+
+    # Changing cfg.qa re-evaluates cached draft without re-calling LLM
+    cfg.qa.check_years = False
+    llm_calls = 0
+
+    def _never_called(s: str, u: str, f: float) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        return "unused"
+
+    reps2 = run_polish(tmp_path, cfg, llm_call_fn=_never_called)
+    assert llm_calls == 0
+    assert "dropped_year" not in reps2[0].flags
+
+    # Lowering disagreement_threshold changes rendered user prompt -> triggers --repolish-stale
+    cfg.asr.secondary.disagreement_threshold = 0.50
+    regen_calls = 0
+
+    def _regen(s: str, u: str, f: float) -> str:
+        nonlocal regen_calls
+        regen_calls += 1
+        assert "[ALT:" not in u
+        return "<!-- 00:12 --> Jeg blev født i 1954 i Vester Nebel."
+
+    run_polish(tmp_path, cfg, repolish_stale=True, llm_call_fn=_regen)
+    assert regen_calls == 1
+
+
+def test_polish_rejects_empty_draft_sha256_on_resume(tmp_path: Path) -> None:
+    from interview_pipe.models import QAReport
+
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    b0 = _sample_block("Vi arbejdede i 1975.", secondary_text=None, agreement_score=None)
+    atomic_write_json(tmp_path / "blocks" / "block_000.json", b0.model_dump())
+    atomic_write_text(tmp_path / "polished" / "block_000.md", "<!-- 00:12 --> Vi arbejdede i 1975.\n")
+    qa_no_sha = QAReport(
+        block_id="block_000",
+        block_content_hash=b0.content_hash,
+        prompt_hash="h",
+        draft_sha256="",
+        model="m",
+        raw_words=4,
+        polished_words=4,
+        word_ratio=1.0,
+    )
+    atomic_write_json(tmp_path / "polished" / "block_000.qa.json", qa_no_sha.model_dump())
+
+    calls = 0
+
+    def _regen(s: str, u: str, f: float) -> str:
+        nonlocal calls
+        calls += 1
+        return "<!-- 00:12 --> Vi arbejdede i 1975."
+
+    run_polish(tmp_path, cfg, llm_call_fn=_regen)
+    assert calls == 1

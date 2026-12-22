@@ -50,11 +50,17 @@ def test_transcribe_edda_resumes_retries_and_invalidates_on_change(tmp_path: Pat
         Utterance(utt_id="utt_00003", start_ms=7000, end_ms=9500, duration_ms=2500, gap_before_ms=500, speaker="Interviewer"),
     ]
     write_jsonl_atomic(tmp_path / "work" / "diarized_utterances.jsonl", [u.model_dump() for u in utts])
+    from interview_pipe.diarize import compute_diarization_settings_fingerprint
+
+    s_fp = compute_diarization_settings_fingerprint(cfg)
     update_manifest(
         tmp_path,
         lambda m: (
             m.stages.__setitem__("preprocess", {"fingerprint": "fp1"}),
-            m.stages.__setitem__("diarize", {"preprocess_fingerprint": "fp1"}),
+            m.stages.__setitem__(
+                "diarize",
+                {"enabled": True, "preprocess_fingerprint": "fp1", "settings_fingerprint": s_fp},
+            ),
         ),
     )
 
@@ -113,7 +119,10 @@ def test_stale_diarization_rejected_and_disabled_ignores_old_diarize(tmp_path: P
         tmp_path,
         lambda m: (
             m.stages.__setitem__("preprocess", {"fingerprint": "full_run_fp"}),
-            m.stages.__setitem__("diarize", {"preprocess_fingerprint": "old_pilot_fp"}),
+            m.stages.__setitem__(
+                "diarize",
+                {"enabled": True, "preprocess_fingerprint": "old_pilot_fp"},
+            ),
         ),
     )
 
@@ -215,3 +224,98 @@ def test_repetition_detector_and_dual_asr_merge() -> None:
     assert merged[0].secondary_model == "KlangAI/pianissimo-da-onnx:int8"
     assert merged[0].secondary_backend == "onnx"
     assert merged[0].agreement_score is not None and merged[0].agreement_score < 0.85
+
+
+def test_edda_repetition_trim_fingerprint_forced_split_and_empty_rejection(tmp_path: Path) -> None:
+    from interview_pipe.diarize import compute_diarization_settings_fingerprint
+
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    cfg.diarization.enabled = False
+    sf.write(tmp_path / "audio" / "master_16k.wav", np.zeros(6 * SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+
+    u_forced = Utterance(utt_id="utt_00001", start_ms=0, end_ms=3000, duration_ms=3000, forced_split=True, speaker="Far")
+    write_jsonl_atomic(tmp_path / "work" / "vad_utterances.jsonl", [u_forced.model_dump()])
+
+    seen_lens: list[int] = []
+
+    def _loop_then_ok(audio: np.ndarray, prompt: str | None) -> str:
+        seen_lens.append(len(audio))
+        if len(seen_lens) == 1:
+            return "det var en god tid det var en god tid det var en god tid"
+        return "Det var en god tid."
+
+    transcribe_utterances_edda(tmp_path, cfg, transcriber_fn=_loop_then_ok)
+    # forced_split retry must preserve the FULL audio slice length!
+    assert seen_lens[0] == seen_lens[1]
+
+    # Changing repetition_trim_ms invalidates cached row
+    cfg.asr.primary.repetition_trim_ms = 500
+    re_calls = 0
+
+    def _after_trim_change(audio: np.ndarray, prompt: str | None) -> str:
+        nonlocal re_calls
+        re_calls += 1
+        return "Retranskriberet efter trim ændring."
+
+    out = transcribe_utterances_edda(tmp_path, cfg, transcriber_fn=_after_trim_change)
+    assert re_calls == 1
+    assert out[0].text == "Retranskriberet efter trim ændring."
+
+    # Empty decoder output (even after empty retry) MUST raise instead of caching
+    (tmp_path / "asr" / "edda_utterances.jsonl").unlink()
+    with pytest.raises(RuntimeError, match="Empty ASR transcription"):
+        transcribe_utterances_edda(tmp_path, cfg, transcriber_fn=lambda a, p: "   ")
+
+    # Diarization settings_fingerprint mismatch (speaker_map changed) MUST be rejected
+    cfg.diarization.enabled = True
+    diar_utt = u_forced.model_copy(update={"speaker": "Far"})
+    write_jsonl_atomic(tmp_path / "work" / "diarized_utterances.jsonl", [diar_utt.model_dump()])
+    old_settings_fp = compute_diarization_settings_fingerprint(cfg)
+    update_manifest(
+        tmp_path,
+        lambda m: (
+            m.stages.__setitem__("preprocess", {"fingerprint": "pfp"}),
+            m.stages.__setitem__(
+                "diarize",
+                {"enabled": True, "preprocess_fingerprint": "pfp", "settings_fingerprint": old_settings_fp},
+            ),
+        ),
+    )
+    cfg.diarization.speaker_map = {"SPEAKER_00": "Mor", "SPEAKER_01": "Interviewer"}
+    with pytest.raises(RuntimeError, match="speaker_map"):
+        transcribe_utterances_edda(tmp_path, cfg, transcriber_fn=lambda a, p: "Hej")
+
+
+def test_secondary_onnx_honors_model_override_and_stereo_channel(tmp_path: Path) -> None:
+    import sys
+    import types
+
+    from interview_pipe.asr_pianissimo import _run_pianissimo_onnx
+
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    cfg.asr.secondary.model = "custom-org/pianissimo-custom"
+
+    ch1 = tmp_path / "audio" / "master_ch1_16k.wav"
+    sf.write(ch1, np.full(2 * SAMPLE_RATE, 0.7, dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+    u = Utterance(utt_id="utt_00001", start_ms=0, end_ms=1000, duration_ms=1000, audio_channel=1)
+
+    loaded: list[str] = []
+    seen_means: list[float] = []
+
+    fake_mod = types.SimpleNamespace(
+        load_model=lambda mid, quantization="int8": (
+            loaded.append(mid)
+            or types.SimpleNamespace(
+                recognize=lambda p: (seen_means.append(round(float(np.mean(sf.read(p)[0])), 2)) or "Hej")
+            )
+        )
+    )
+    with patch.dict(sys.modules, {"onnx_asr": fake_mod}):
+        out_map, model_id = _run_pianissimo_onnx(tmp_path, [u], cfg)
+
+    assert loaded == ["custom-org/pianissimo-custom"]
+    assert model_id == "custom-org/pianissimo-custom:int8"
+    assert seen_means == [0.7]
+    assert out_map == {"utt_00001": "Hej"}

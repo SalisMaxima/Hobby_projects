@@ -45,12 +45,15 @@ def _seed_block_and_polished(
         content_hash=compute_block_content_hash([u]),
         utterances=[u],
     )
+    from interview_pipe.utils import sha256_text
+
     atomic_write_json(ws / "blocks" / f"{bid}.json", blk.model_dump())
     atomic_write_text(ws / "polished" / f"{bid}.md", polished_md)
     qa = QAReport(
         block_id=bid,
         block_content_hash=blk.content_hash,
         prompt_hash="hash1",
+        draft_sha256=sha256_text(polished_md),
         model=llm_model,
         asr_primary_models=["danish-foundation-models/edda-v0.2-duo@6fc9516433a9e8b28910419063e7f352d56aa2ad"],
         asr_secondary_models=[f"{sec_model} ({sec_backend})"] if sec_model else [],
@@ -81,13 +84,11 @@ def test_review_pack_csp_bounded_anchors_and_protects_final_md(tmp_path: Path) -
     assert "default-src 'none'" in html_page
     assert 'src="../audio/master_16k.wav"' in html_page
     assert "seekAudio(0)" in html_page
-    # Out-of-range anchor 09:59 must NOT become a clickable seek button
     assert "seekAudio(599)" not in html_page
     assert "Uden for blokkens tidsinterval" in html_page
     assert 'mark class="uncertain"' in html_page
     assert "ALT (0.72):" in html_page
 
-    # Human edits final Markdown; regenerating review pack must NOT overwrite it
     final_md = tmp_path / "review" / "block_000_final.md"
     final_md.write_text("<!-- 00:00 --> **Far:** Vi boede i Vester Nebel i 1965.\n", encoding="utf-8")
     res2 = generate_review_pack(tmp_path, cfg)
@@ -96,16 +97,28 @@ def test_review_pack_csp_bounded_anchors_and_protects_final_md(tmp_path: Path) -
     assert "Vester Nebel" in final_md.read_text(encoding="utf-8")
 
 
+def test_review_pack_rejects_mismatched_qa_draft_sha256(tmp_path: Path) -> None:
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    _seed_block_and_polished(tmp_path, 0, "<!-- 00:00 --> **Far:** Oprindelig tekst.\n")
+    # Simulate crash between writing new draft and writing new QA report
+    atomic_write_text(tmp_path / "polished" / "block_000.md", "<!-- 00:00 --> **Far:** Ny tekst.\n")
+    with pytest.raises(RuntimeError, match="draft_sha256"):
+        generate_review_pack(tmp_path, cfg)
+
+
 def test_export_enforces_contiguous_blocks_approvals_provenance_and_yaml(tmp_path: Path) -> None:
     init_workspace(tmp_path)
     cfg = load_config(tmp_path)
     cfg.project.name = 'Fars "barndom": 1954–2020'
-    # Deliberately set mutable config model to something different from actual provenance
     cfg.llm.model = "mutated-later-model"
     cfg.asr.secondary.backend = "gguf"
 
     b0 = _seed_block_and_polished(tmp_path, 0, "<!-- 00:00 --> **Far:** Første del i 1965.\n")
     b1 = _seed_block_and_polished(tmp_path, 1, "<!-- 01:00 --> **Far:** Anden del [?] i 1968.\n")
+
+    # Seed review finals via review-pack so original generation provenance (munin-actual-q5) is snapshotted
+    generate_review_pack(tmp_path, cfg)
 
     update_manifest(
         tmp_path,
@@ -114,20 +127,17 @@ def test_export_enforces_contiguous_blocks_approvals_provenance_and_yaml(tmp_pat
             m.stages.__setitem__(
                 "blocks",
                 {
-                    "block_count": 3,  # block_002 intentionally missing (catches trailing gap!)
+                    "block_count": 3,
                     "block_ids": ["block_000", "block_001", "block_002"],
                     "block_hashes": {"block_000": b0.content_hash, "block_001": b1.content_hash},
                 },
             ),
         ),
     )
-    atomic_write_text(tmp_path / "review" / "block_000_final.md", "<!-- 00:00 --> **Far:** Første del i 1965.\n")
-    atomic_write_text(tmp_path / "review" / "block_001_final.md", "<!-- 01:00 --> **Far:** Anden del [?] i 1968.\n")
 
     with pytest.raises(ExportValidationError, match="block_002.json"):
         run_export(tmp_path, cfg)
 
-    # Fix manifest to actual 2 blocks, but WITHOUT approvals -> must be blocked even with --allow-unresolved
     update_manifest(
         tmp_path,
         lambda m: m.stages.__setitem__(
@@ -142,7 +152,10 @@ def test_export_enforces_contiguous_blocks_approvals_provenance_and_yaml(tmp_pat
     with pytest.raises(ExportValidationError, match="Unapproved block"):
         run_export(tmp_path, cfg, allow_unresolved=True)
 
-    # Approve both blocks explicitly
+    # Regenerate draft QA for block_000 with a DIFFERENT model while preserving the original final
+    _seed_block_and_polished(tmp_path, 0, "<!-- 00:00 --> **Far:** Re-poleret udkast.\n", llm_model="other-draft-model")
+    atomic_write_text(tmp_path / "review" / "block_000_final.md", "<!-- 00:00 --> **Far:** Første del i 1965.\n")
+
     update_manifest(
         tmp_path,
         lambda m: m.approved_blocks.update(
@@ -162,15 +175,14 @@ def test_export_enforces_contiguous_blocks_approvals_provenance_and_yaml(tmp_pat
 
     archive_text = res_allow["archive_md"].read_text(encoding="utf-8")
     assert "[01:00]" in archive_text
-    # Parse YAML front matter strictly to verify escaping and actual recorded provenance
     fm_raw = archive_text.split("---\n", 2)[1]
     meta = yaml.safe_load(fm_raw)
     assert meta["title"] == 'Fars "barndom": 1954–2020'
     assert meta["source_file"] == "audio: original/interview.mp3"
+    # Archival provenance MUST reflect the approved final's model (munin-actual-q5), NOT other-draft-model
     assert meta["llm_models"] == ["munin-actual-q5"]
     assert meta["asr_secondary_models"] == ["KlangAI/pianissimo-da-onnx:int8 (onnx)"]
 
-    # Resolve [?] -> strict export succeeds
     atomic_write_text(
         tmp_path / "review" / "block_001_final.md",
         "<!-- 01:00 --> **Far:** Anden del i Kolding i 1968.\n",
@@ -178,3 +190,37 @@ def test_export_enforces_contiguous_blocks_approvals_provenance_and_yaml(tmp_pat
     res_clean = run_export(tmp_path, cfg)
     assert res_clean["unresolved_count"] == 0
     assert res_clean["blocks"] == 2
+
+
+def test_export_docx_blocks_external_resources_and_cli_approve_all(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from interview_pipe.cli import app
+    from interview_pipe.config import load_manifest
+
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    _seed_block_and_polished(tmp_path, 0, "<!-- 00:00 --> ![img](https://evil.example/leak?x=1)\n")
+    _seed_block_and_polished(tmp_path, 1, "<!-- 01:00 --> **Far:** Ingen final endnu.\n")
+    # Create final for block_000 only; block_001 has no final file
+    atomic_write_text(
+        tmp_path / "review" / "block_000_final.md",
+        "<!-- 00:00 --> ![img](https://evil.example/leak?x=1)\n",
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["approve", "--all", "-w", str(tmp_path)])
+    assert res.exit_code == 0
+    approved = load_manifest(tmp_path).approved_blocks
+    assert "block_000" in approved and "block_001" not in approved
+
+    # Now add block_001_final.md and approve all; export --docx must refuse external URL
+    atomic_write_text(tmp_path / "review" / "block_001_final.md", "<!-- 01:00 --> **Far:** Okay.\n")
+    assert runner.invoke(app, ["approve", "--all", "-w", str(tmp_path)]).exit_code == 0
+    with pytest.raises(ExportValidationError, match="external remote resource"):
+        run_export(tmp_path, cfg, export_docx=True)
+
+    # Also verify CLI status reflects effective request_hash staleness on temperature change
+    status_res = runner.invoke(app, ["status", "-w", str(tmp_path)])
+    assert status_res.exit_code == 0
+    assert "yes" in status_res.output

@@ -104,3 +104,56 @@ def test_assign_speakers_preserves_full_vad_span_with_no_dropped_edges() -> None
     assert sum(u.duration_ms for u in aligned) == 10_000
     assert aligned[0].speaker == "Far"
     assert aligned[1].speaker == "Interviewer"
+
+
+def test_run_preprocess_stages_wavs_and_invalidates_downstream(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    from interview_pipe.audio import run_preprocess
+    from interview_pipe.config import load_manifest
+
+    init_workspace(tmp_path)
+    cfg = load_config(tmp_path)
+    (tmp_path / cfg.audio.source_file).write_bytes(b"src-audio")
+    live_wav = tmp_path / "audio" / "master_16k.wav"
+    sf.write(live_wav, np.full(SAMPLE_RATE, 0.2, dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+    old_bytes = live_wav.read_bytes()
+
+    # Failure during VAD must NOT overwrite existing master_16k.wav
+    def _fake_norm(ws: Path, c: object, pilot_seconds: int | None = None, stage_prefix: str = "") -> list[Path]:
+        sp = ws / "audio" / f"{stage_prefix}master_16k.wav"
+        sf.write(sp, np.full(SAMPLE_RATE, 0.5, dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+        return [sp]
+
+    with (
+        patch("interview_pipe.audio.normalize_audio", side_effect=_fake_norm),
+        patch("interview_pipe.audio.run_silero_vad", side_effect=RuntimeError("vad boom")),
+        pytest.raises(RuntimeError, match="vad boom"),
+    ):
+        run_preprocess(tmp_path, cfg)
+    assert live_wav.read_bytes() == old_bytes
+
+    # Reviewed/approved workspace blocks reprocessing without force_reprocess=True
+    (tmp_path / "review" / "block_000_final.md").write_text("edited\n", encoding="utf-8")
+    update_manifest(
+        tmp_path,
+        lambda m: (
+            m.stages.__setitem__("blocks", {"block_count": 1}),
+            m.approved_blocks.__setitem__("block_000", "oldhash"),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="reviewed or approved"):
+        run_preprocess(tmp_path, cfg)
+
+    # force_reprocess=True publishes staged WAV and invalidates downstream stages + approvals
+    fake_utt = Utterance(utt_id="utt_00001", start_ms=0, end_ms=1000, duration_ms=1000)
+    with (
+        patch("interview_pipe.audio.normalize_audio", side_effect=_fake_norm),
+        patch("interview_pipe.audio.run_silero_vad", return_value=[fake_utt]),
+    ):
+        run_preprocess(tmp_path, cfg, force_reprocess=True)
+    assert live_wav.read_bytes() != old_bytes
+    m = load_manifest(tmp_path)
+    assert "blocks" not in m.stages
+    assert m.approved_blocks == {}
+    assert (tmp_path / "review" / "block_000_final.md").read_text(encoding="utf-8") == "edited\n"

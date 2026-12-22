@@ -301,8 +301,8 @@ Group consecutive utterances into LLM editing blocks (`blocks/block_NNN.json`):
 
 #### 5.6.2 Prompt, Effective Request Hash & Draft Hash
 - Combines `prompts/system_danish.txt`, structured `prompts/glossary.yaml`, and up to 8 `prompts/few_shot.yaml` examples into `prompt_hash`.
-- Computes `request_hash` over `prompt_hash`, `block.content_hash`, effective `prev_context`, and LLM generation settings (`model`, `temperature`, `top_p`, `num_ctx`, `max_tokens`, `disable_thinking`, `is_ollama`).
-- Records `draft_sha256` and per-block ASR provenance in `polished/block_NNN.qa.json`; normal resume skips a block only when both `.md` and `.qa.json` exist, `block_content_hash` matches, and `draft_sha256` matches the saved file.
+- Computes `request_hash` over `prompt_hash`, `block.content_hash`, the **rendered user prompt** (capturing `prev_context`, `disagreement_threshold`, and `[ALT: ...]` hints), and LLM generation settings (`model`, `temperature`, `top_p`, `num_ctx`, `max_tokens`, `disable_thinking`, `is_ollama`). Both `polish --repolish-stale` and `status` share this exact helper.
+- Records non-empty `draft_sha256` and per-block ASR provenance in `polished/block_NNN.qa.json`; normal resume skips a block only when both `.md` and `.qa.json` exist, `block_content_hash` matches, and `draft_sha256` matches the saved file, and re-evaluates QA under the current `qa:` thresholds.
 
 #### 5.6.3 Automated QA Guardrails (`polished/block_NNN.qa.json`)
 | Check | Rule / Threshold | Action on Violation |
@@ -311,19 +311,19 @@ Group consecutive utterances into LLM editing blocks (`blocks/block_NNN.json`):
 | **Year & Number Retention** | 4-digit years (`18xx|19xx|20xx`) from raw ASR present in polished output | Flag `dropped_year` |
 | **Repetition Loop** | Any 5+ word n-gram repeated `>= 3` times consecutively | Flag `llm_repetition_loop`; auto-retry once with `frequency_penalty: 0.2` |
 | **Per-Paragraph & Bounded Anchors** | Every non-empty paragraph must contain a `<!-- MM:SS -->` anchor within `[block.start_ms, block.end_ms]` | Flag `missing_anchors` / `invalid_anchor_timestamp` |
-| **Context Bleed** | Strips timestamps and speaker labels from both `<previous_context>` tail and first polished sentence before comparing | Flag `context_bleed` |
+| **Context Bleed** | Strips raw `[MM:SS] Speaker:` and Markdown `<!-- MM:SS --> **Speaker:**` prefixes (preserving plain narrative colons) and checks the opening polished sentence against **all** sentences in `<previous_context>` | Flag `context_bleed` |
 
 #### 5.6.4 Safe Re-Polishing & Seed Tracking
-- `review-pack` records each seeded copy's hash in `manifest.review_seeds[block_id]`.
-- `interview-pipe polish --repolish-stale` skips any block that is approved or whose `review/block_NNN_final.md` differs from its recorded `seed_sha256` (human-edited). For untouched seeded drafts whose `request_hash` changed, it regenerates the draft **and refreshes the untouched `review/block_NNN_final.md` copy** (updating `seed_sha256`).
+- `review-pack` validates `qa.draft_sha256` and records each seeded copy's hash plus generation provenance in `manifest.review_seeds[block_id]`.
+- `interview-pipe polish --repolish-stale` skips any block that is approved or whose `review/block_NNN_final.md` differs from its recorded `seed_sha256` (human-edited). For untouched seeded drafts whose `request_hash` changed, it regenerates the draft and refreshes `review/block_NNN_final.md` (re-checking approval and updating `seed_sha256` + provenance inside ONE locked manifest transaction).
 
 ---
 
 ### 5.7 Stage 4: Side-by-Side Review & Feedback Loop
 
 1. **`interview-pipe review-pack`**:
-   - Verifies `polished/block_NNN.qa.json`'s `block_content_hash` matches `blocks/block_NNN.json`.
-   - Seeds missing `review/block_NNN_final.md` (recording `seed_sha256`) and refreshes untouched seeds if the draft changed; never overwrites human edits or approvals.
+   - Verifies `polished/block_NNN.qa.json` exists, matches `blocks/block_NNN.json`'s `content_hash`, and matches the draft's `draft_sha256`.
+   - Seeds missing `review/block_NNN_final.md` (recording `seed_sha256` and generation provenance) and refreshes untouched seeds under the manifest lock; never overwrites human edits or approvals.
    - Generates an offline static HTML page `review/block_NNN_review.html` with a strict **Content-Security-Policy** (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src 'self';`), escaped text, validated seekable `<audio>` jump links (`t - 1.5 s`), and out-of-range timestamps rendered as non-clickable warning badges.
 2. **Feedback Loop:** Edit `review/block_NNN_final.md`, refine `glossary.yaml` / `few_shot.yaml`, run `interview-pipe polish --repolish-stale` to update unedited remaining drafts, and explicitly run `interview-pipe approve <block_id>` (or `--all`) when finished.
 
@@ -336,9 +336,10 @@ Command: `interview-pipe export [--allow-unresolved] [--docx]`
 1. **Contiguous Completeness Check:** Verify the full expected sequence `block_000 .. block_{block_count-1}` from `manifest.stages["blocks"]` (catching missing middle **and** trailing blocks), verifying each block JSON's `content_hash` and non-empty `review/block_NNN_final.md`.
 2. **Explicit Approval Check:** Require `manifest.approved_blocks[block_id] == block.content_hash` for every block. `--allow-unresolved` waives **only** `[?]` markers, never missing blocks or approvals.
 3. **Unresolved Marker Check:** Scan all `review/block_*_final.md` for `[?]` with block, line, and nearest timestamp.
-4. **Provenance & Clean Assembly:**
+4. **Offline DOCX Safety:** Before running `pandoc`, reject any external remote resource URLs (`http(s)://`, `ftp://`, `//`) in Markdown images or raw HTML tags, and invoke `pandoc --from=markdown-raw_html`.
+5. **Provenance & Clean Assembly:**
    - Produce `exports/livshistorie_samlet.md` (strips `<!-- MM:SS -->` comments) and optional `.docx` via `pandoc`.
-   - Produce `exports/livshistorie_arkiv.md` with **YAML-serialized** front matter (`yaml.safe_dump`) containing actual per-block ASR/LLM model provenance captured at generation time (never mutable current config).
+   - Produce `exports/livshistorie_arkiv.md` with **YAML-serialized** front matter (`yaml.safe_dump`) using the provenance snapshotted with each final/seed in `manifest.review_seeds` (so later draft re-polishes never relabel preserved finals).
 
 ---
 
@@ -376,14 +377,18 @@ diarization:
 asr:
   primary:
     model: "danish-foundation-models/edda-v0.2-duo"
+    revision: "6fc9516433a9e8b28910419063e7f352d56aa2ad"
+    local_files_only: false
     dtype: "float16"
     device: "cuda"
     use_prev_prompt: true
     max_prompt_gap_ms: 3000
+    repetition_trim_ms: 200
   secondary:
     enabled: false
     backend: "gguf" # gguf | onnx | nemo
-    model: "KlangAI/pianissimo-da-gguf"
+    model: "" # Empty = backend default (override to pin another repo/file)
+    gguf_path: ""
     disagreement_threshold: 0.85
 
 blocks:
@@ -393,36 +398,42 @@ blocks:
   preferred_pause_ms: 1500
 
 llm:
-  base_url: "http://localhost:8080/v1" # llama-server (or http://localhost:11434/v1 for Ollama)
+  # Default: loopback llama-server OpenAI-compatible endpoint.
+  # For Ollama, set is_ollama: true to use native /api/chat at ollama_base_url (so num_ctx and think: false apply).
+  base_url: "http://127.0.0.1:8080/v1"
   model: "munin-qwen3.5-9B.Q5_K_M.gguf"
   temperature: 0.18
   top_p: 0.9
   num_ctx: 16384
   max_tokens: 4096
   disable_thinking: true
+  is_ollama: false
   timeout_s: 180
   max_retries: 3
   auto_unload_ollama_before_asr: true
+  ollama_base_url: "http://127.0.0.1:11434"
 
 qa:
   min_word_ratio: 0.68
   max_word_ratio: 1.15
   check_years: true
+  check_context_bleed: true
 ```
 
 ### 6.2 CLI Commands
 
 | Command | Purpose |
 |---|---|
-| `interview-pipe init <dir>` | Scaffold workspace folders, `.gitignore`, example config & prompts |
-| `interview-pipe preflight --stage <asr\|polish>` | Validate binaries, SHA-256, CUDA/VRAM headroom, and backend reachability |
-| `interview-pipe preprocess [--pilot-seconds 300]` | Normalize master WAV + run Silero VAD (`work/vad_utterances.jsonl`) |
-| `interview-pipe diarize` | Run optional speaker diarization (`work/diarized_utterances.jsonl`) |
-| `interview-pipe transcribe [--dual]` | Run `edda-v0.2-duo` (+ optional `pianissimo-da`) and build semantic blocks |
-| `interview-pipe polish [--repolish-stale] [--block NNN]` | Run `munin-qwen3.5-9B` + automated QA guardrails |
-| `interview-pipe review-pack` | Initialize missing `review/*_final.md` and generate HTML audio-jump review pages |
-| `interview-pipe status` | Print per-block table (ASR warnings, QA flags, `[?]` count, review state, staleness) |
-| `interview-pipe export [--allow-unresolved] [--docx]` | Validate completeness & assemble final reader + archival outputs |
+| `interview-pipe init <dir>` | Scaffold workspace folders, append required `.gitignore` rules, copy packaged templates |
+| `interview-pipe preflight --stage <asr\|polish>` | Validate binaries, SHA-256, CUDA/VRAM headroom, and loopback backend reachability |
+| `interview-pipe preprocess [--pilot-seconds 300] [--force-reprocess]` | Stage normalization + Silero VAD, invalidate dependent stages before publishing |
+| `interview-pipe diarize` | Run optional `pyannote.audio <4.0` diarization with GPU preflight and settings fingerprint |
+| `interview-pipe transcribe [--dual] [--force-rebuild]` | Run pinned `edda-v0.2-duo` (+ optional `pianissimo-da`) and build semantic blocks |
+| `interview-pipe polish [--repolish-stale] [--block block_NNN\|NNN]` | Run local `munin-qwen3.5-9B` + automated QA guardrails |
+| `interview-pipe review-pack` | Seed/refresh untouched `review/*_final.md` and generate offline CSP HTML review pages |
+| `interview-pipe approve [<block_id>\|--all]` | Validate all targets first and atomically commit hash-bound approvals |
+| `interview-pipe status` | Print per-block table (QA, effective request-hash staleness, `[?]` count, approval state) |
+| `interview-pipe export [--allow-unresolved] [--docx]` | Validate contiguous blocks, approvals, external URLs & assemble reader/archival outputs |
 
 ---
 

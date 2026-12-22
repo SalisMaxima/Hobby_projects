@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,13 +13,14 @@ from typing import Any
 def validate_loopback_url(url: str) -> str:
     """Validate that a URL targets a direct loopback endpoint with no credentials.
 
-    Allows only http/https schemes targeting 'localhost' or an IP literal with
-    ip.is_loopback (e.g., 127.0.0.0/8, ::1).
+    Allows only http/https schemes targeting 'localhost' (verified to resolve solely
+    to loopback addresses when resolvable) or an IP literal with ip.is_loopback.
     """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(
-            f"Only http/https loopback URLs are allowed for local processing (got scheme {parsed.scheme!r} in {url!r})."
+            f"Only http/https loopback URLs are allowed for local processing "
+            f"(got scheme {parsed.scheme!r} in {url!r})."
         )
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"Embedded credentials are not allowed in local endpoint URL: {url!r}")
@@ -27,7 +29,25 @@ def validate_loopback_url(url: str) -> str:
     if not host:
         raise ValueError(f"Missing hostname in local endpoint URL: {url!r}")
 
-    if host != "localhost":
+    if host == "localhost":
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr = str(info[4][0]).split("%", 1)[0]
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError as exc:
+                raise ValueError(
+                    f"'localhost' resolved to unparseable address {addr!r} in {url!r}."
+                ) from exc
+            if not ip.is_loopback:
+                raise ValueError(
+                    f"'localhost' resolved to non-loopback address {addr!r} in {url!r}. "
+                    "Check /etc/hosts before sending private interview data."
+                )
+    else:
         try:
             ip = ipaddress.ip_address(host)
         except ValueError as exc:

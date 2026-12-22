@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import subprocess
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import soundfile as sf
 
-from .config import update_manifest
-from .models import AudioConfig, PipelineConfig, Utterance, VadConfig
+from .config import load_manifest, update_manifest
+from .models import AudioConfig, Manifest, PipelineConfig, Utterance, VadConfig
 from .preflight import verify_source_audio
 from .utils import sha256_file, sha256_text, write_jsonl_atomic
 
@@ -58,11 +59,12 @@ def normalize_audio(
     workspace: Path,
     cfg: PipelineConfig,
     pilot_seconds: int | None = None,
+    stage_prefix: str = "",
 ) -> list[Path]:
     """Verify source SHA-256 first, then normalize source audio to 16 kHz mono WAV(s).
 
-    When audio.stereo_speaker_split is True, writes master_ch0_16k.wav and master_ch1_16k.wav
-    in addition to a mixed master_16k.wav (for timeline-aligned HTML review playback).
+    When stage_prefix is provided, writes staged temporary WAVs instead of overwriting
+    live master WAVs directly.
     """
     source, _ = verify_source_audio(workspace, cfg)
 
@@ -70,14 +72,14 @@ def normalize_audio(
     out_dir.mkdir(parents=True, exist_ok=True)
     outputs: list[Path] = []
 
-    master = out_dir / "master_16k.wav"
+    master = out_dir / f"{stage_prefix}master_16k.wav"
     cmd_mix = build_ffmpeg_normalize_cmd(source, master, cfg.audio, pilot_seconds=pilot_seconds)
     subprocess.run(cmd_mix, check=True)
     outputs.append(master)
 
     if cfg.audio.stereo_speaker_split:
         for ch_idx in (0, 1):
-            ch_out = out_dir / f"master_ch{ch_idx}_16k.wav"
+            ch_out = out_dir / f"{stage_prefix}master_ch{ch_idx}_16k.wav"
             cmd_ch = build_ffmpeg_normalize_cmd(
                 source,
                 ch_out,
@@ -135,11 +137,7 @@ def merge_and_cap_segments(
     audio_channel: int | None = None,
     id_prefix: str = "utt",
 ) -> list[Utterance]:
-    """Merge short adjacent speech segments and hard-cap every utterance <= max_utterance_s.
-
-    Segments exceeding max_utterance_s (default 28 s, strictly below Whisper's 30 s window)
-    are split at the lowest-RMS energy frame in [18 s, 27 s] and flagged forced_split=True.
-    """
+    """Merge short adjacent speech segments and hard-cap every utterance <= max_utterance_s."""
     if not raw_segments:
         return []
 
@@ -278,44 +276,83 @@ def run_preprocess(
     workspace: Path,
     cfg: PipelineConfig,
     pilot_seconds: int | None = None,
+    force_reprocess: bool = False,
 ) -> list[Utterance]:
-    """Verify source, normalize audio, run Silero VAD, and record preprocess fingerprint."""
-    norm_paths = normalize_audio(workspace, cfg, pilot_seconds=pilot_seconds)
-    wav_hashes = {p.name: sha256_file(p) for p in norm_paths}
+    """Stage normalization + VAD, then atomically publish audio and invalidate downstream stages."""
+    manifest = load_manifest(workspace)
+    review_dir = workspace / "review"
+    has_reviewed = (review_dir.exists() and any(review_dir.glob("block_*_final.md"))) or bool(
+        manifest.approved_blocks
+    )
+    if has_reviewed and not force_reprocess:
+        raise RuntimeError(
+            "Workspace already contains reviewed or approved transcript files. "
+            "Use a separate workspace (recommended for full runs after a pilot), or pass "
+            "--force-reprocess to replace audio and invalidate dependent stages "
+            "(human-edited review/*_final.md files will not be deleted)."
+        )
 
-    if cfg.audio.stereo_speaker_split:
-        left_utts = run_silero_vad(
-            workspace / "audio" / "master_ch0_16k.wav",
-            cfg.vad,
-            speaker=cfg.audio.left_channel_speaker,
-            audio_channel=0,
+    stage_prefix = f".staging.{os.getpid()}."
+    staged_paths: list[Path] = []
+    try:
+        staged_paths = normalize_audio(
+            workspace, cfg, pilot_seconds=pilot_seconds, stage_prefix=stage_prefix
         )
-        right_utts = run_silero_vad(
-            workspace / "audio" / "master_ch1_16k.wav",
-            cfg.vad,
-            speaker=cfg.audio.right_channel_speaker,
-            audio_channel=1,
-        )
-        combined = sorted(left_utts + right_utts, key=lambda u: (u.start_ms, u.end_ms, u.audio_channel or 0))
-        utterances: list[Utterance] = []
-        prev_end = 0
-        for idx, u in enumerate(combined, start=1):
-            gap = u.start_ms - prev_end if idx > 1 else u.start_ms
-            utterances.append(
-                u.model_copy(
-                    update={"utt_id": f"utt_{idx:05d}", "gap_before_ms": max(0, gap)}
-                )
+
+        # Compute hashes keyed by the final published filenames
+        wav_hashes: dict[str, str] = {}
+        staged_map: list[tuple[Path, Path]] = []
+        for sp in staged_paths:
+            final_name = sp.name.removeprefix(stage_prefix)
+            wav_hashes[final_name] = sha256_file(sp)
+            staged_map.append((sp, workspace / "audio" / final_name))
+
+        if cfg.audio.stereo_speaker_split:
+            left_utts = run_silero_vad(
+                workspace / "audio" / f"{stage_prefix}master_ch0_16k.wav",
+                cfg.vad,
+                speaker=cfg.audio.left_channel_speaker,
+                audio_channel=0,
             )
-            prev_end = max(prev_end, u.end_ms)
-    else:
-        utterances = run_silero_vad(workspace / "audio" / "master_16k.wav", cfg.vad)
-
-    out_path = workspace / "work" / "vad_utterances.jsonl"
-    write_jsonl_atomic(out_path, [u.model_dump() for u in utterances])
+            right_utts = run_silero_vad(
+                workspace / "audio" / f"{stage_prefix}master_ch1_16k.wav",
+                cfg.vad,
+                speaker=cfg.audio.right_channel_speaker,
+                audio_channel=1,
+            )
+            combined = sorted(
+                left_utts + right_utts,
+                key=lambda u: (u.start_ms, u.end_ms, u.audio_channel or 0),
+            )
+            utterances: list[Utterance] = []
+            prev_end = 0
+            for idx, u in enumerate(combined, start=1):
+                gap = u.start_ms - prev_end if idx > 1 else u.start_ms
+                utterances.append(
+                    u.model_copy(
+                        update={"utt_id": f"utt_{idx:05d}", "gap_before_ms": max(0, gap)}
+                    )
+                )
+                prev_end = max(prev_end, u.end_ms)
+        else:
+            utterances = run_silero_vad(
+                workspace / "audio" / f"{stage_prefix}master_16k.wav",
+                cfg.vad,
+            )
+    except Exception:
+        for sp in staged_paths:
+            with contextlib.suppress(OSError):
+                sp.unlink()
+        raise
 
     fingerprint = compute_preprocess_fingerprint(wav_hashes, cfg, pilot_seconds)
+    out_path = workspace / "work" / "vad_utterances.jsonl"
 
-    def _record(m: Any) -> None:
+    # Invalidate dependent stages BEFORE publishing the new master WAVs
+    def _invalidate_and_record(m: Manifest) -> None:
+        for dep in ("diarize", "asr_edda", "asr_merged", "blocks", "polish"):
+            m.stages.pop(dep, None)
+        m.approved_blocks.clear()
         m.stages["preprocess"] = {
             "fingerprint": fingerprint,
             "wav_hashes": wav_hashes,
@@ -324,5 +361,9 @@ def run_preprocess(
             "stereo_speaker_split": cfg.audio.stereo_speaker_split,
         }
 
-    update_manifest(workspace, _record)
+    # Commit invalidation of dependent stages BEFORE publishing new master WAVs
+    update_manifest(workspace, _invalidate_and_record)
+    for sp, dest in staged_map:
+        os.replace(sp, dest)
+    write_jsonl_atomic(out_path, [u.model_dump() for u in utterances])
     return utterances

@@ -16,6 +16,7 @@ from .asr_edda import _slice_audio, resolve_utterance_wav
 from .audio import SAMPLE_RATE
 from .config import update_manifest
 from .models import GlossaryFile, PipelineConfig, Utterance
+from .preflight import ensure_gpu_ready
 from .utils import read_jsonl_resumable, sha256_file, tokenize_normalized, write_jsonl_atomic
 
 
@@ -76,10 +77,11 @@ def _run_pianissimo_gguf(
         raise RuntimeError(
             f"Secondary ASR backend 'gguf' requires '{cli}' (from transcribe.cpp) on PATH."
         )
-    gguf_path = cfg.asr.secondary.gguf_path
-    if not gguf_path or not Path(gguf_path).exists():
+    raw_gguf = cfg.asr.secondary.gguf_path.strip() or cfg.asr.secondary.model.strip()
+    gguf_path = Path(raw_gguf).expanduser() if raw_gguf else Path("")
+    if not raw_gguf or not gguf_path.exists():
         raise FileNotFoundError(
-            f"Set asr.secondary.gguf_path to a downloaded pianissimo-da GGUF file (got {gguf_path!r})."
+            f"Set asr.secondary.gguf_path (or asr.secondary.model) to a local pianissimo-da GGUF file (got {raw_gguf!r})."
         )
 
     out: dict[str, str] = {}
@@ -90,14 +92,13 @@ def _run_pianissimo_gguf(
             audio = _slice_audio(wav_path, u.start_ms, u.end_ms)
             sf.write(slice_wav, audio, SAMPLE_RATE, subtype="PCM_16")
             proc = subprocess.run(
-                [cli, "-m", gguf_path, "-l", cfg.project.language, str(slice_wav)],
+                [cli, "-m", str(gguf_path), "-l", cfg.project.language, str(slice_wav)],
                 capture_output=True,
                 text=True,
                 check=True,
             )
             out[u.utt_id] = proc.stdout.strip()
-    model_id = Path(gguf_path).name
-    return out, model_id
+    return out, gguf_path.name
 
 
 def _run_pianissimo_onnx(
@@ -112,7 +113,7 @@ def _run_pianissimo_onnx(
             "Secondary ASR backend 'onnx' requires onnx-asr: pip install -e \".[onnx]\""
         ) from exc
 
-    model_id = "KlangAI/pianissimo-da-onnx"
+    model_id = cfg.asr.secondary.model.strip() or "KlangAI/pianissimo-da-onnx"
     model = onnx_asr.load_model(model_id, quantization="int8")
     out: dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="pianissimo_onnx_") as tmp_dir:
@@ -150,8 +151,12 @@ def _run_pianissimo_nemo(
             "Secondary ASR backend 'nemo' requires nemo_toolkit[asr] (recommended in a separate venv)."
         ) from exc
 
-    model_id = "KlangAI/pianissimo-da"
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_cuda = torch.cuda.is_available()
+    if use_cuda:
+        ensure_gpu_ready(cfg, device="cuda", min_free_vram_mib=3000)
+
+    model_id = cfg.asr.secondary.model.strip() or "KlangAI/pianissimo-da"
+    device = torch.device("cuda" if use_cuda else "cpu")
     model = ASRModel.from_pretrained(model_id, map_location=device).eval()
 
     phrases = _load_glossary_phrases(workspace)

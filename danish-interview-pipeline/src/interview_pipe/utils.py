@@ -69,20 +69,26 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def read_jsonl_resumable(path: Path) -> tuple[list[dict[str, Any]], bool]:
-    """Read JSONL rows, recovering cleanly if only the final row is torn/truncated.
+    """Read JSONL rows from binary lines, recovering from a torn final row or missing newline.
 
-    Corruption on any non-final line raises ValueError.
-    Returns (valid_items, recovered_torn_tail).
+    - Handles UTF-8 multibyte truncation (e.g., Danish å/ø/æ) in the final row.
+    - Normalizes a missing terminal newline even when the final JSON object parses cleanly.
+    - Raises ValueError on any corruption before the final non-empty row.
+    Returns (valid_items, rewrote_file).
     """
     if not path.exists():
         return [], False
 
-    raw_lines: list[tuple[int, str]] = []
-    with open(path, encoding="utf-8") as f:
-        for line_no, line in enumerate(f, start=1):
-            stripped = line.strip()
-            if stripped:
-                raw_lines.append((line_no, stripped))
+    raw_bytes = path.read_bytes()
+    if not raw_bytes:
+        return [], False
+
+    missing_trailing_newline = not raw_bytes.endswith(b"\n")
+    raw_lines: list[tuple[int, bytes]] = []
+    for line_no, raw_line in enumerate(raw_bytes.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if stripped:
+            raw_lines.append((line_no, stripped))
 
     if not raw_lines:
         return [], False
@@ -90,10 +96,11 @@ def read_jsonl_resumable(path: Path) -> tuple[list[dict[str, Any]], bool]:
     items: list[dict[str, Any]] = []
     recovered = False
     last_idx = len(raw_lines) - 1
-    for idx, (line_no, stripped) in enumerate(raw_lines):
+    for idx, (line_no, line_bytes) in enumerate(raw_lines):
         try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+            text = line_bytes.decode("utf-8")
+            obj = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             if idx == last_idx:
                 recovered = True
                 break
@@ -105,9 +112,10 @@ def read_jsonl_resumable(path: Path) -> tuple[list[dict[str, Any]], bool]:
             raise ValueError(f"Expected JSON object on line {line_no} in {path}")
         items.append(obj)
 
-    if recovered:
+    rewrote = recovered or (bool(items) and missing_trailing_newline)
+    if rewrote:
         write_jsonl_atomic(path, items)
-    return items, recovered
+    return items, rewrote
 
 
 def write_jsonl_atomic(path: Path, records: list[dict[str, Any]]) -> None:

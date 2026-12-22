@@ -84,6 +84,12 @@ def build_semantic_blocks(utterances: list[Utterance], cfg: BlocksConfig) -> lis
 
         while end < n:
             u_words = max(1, count_words(utterances[end].text))
+            if u_words > cfg.hard_max_words:
+                raise ValueError(
+                    f"Utterance {utterances[end].utt_id} has {u_words} words, exceeding "
+                    f"blocks.hard_max_words={cfg.hard_max_words}. Inspect for an ASR hallucination "
+                    "or increase blocks.hard_max_words."
+                )
             if words_so_far > 0 and words_so_far + u_words > cfg.hard_max_words:
                 break
             words_so_far += u_words
@@ -112,8 +118,8 @@ def build_semantic_blocks(utterances: list[Utterance], cfg: BlocksConfig) -> lis
             Block(
                 block_id=f"block_{block_idx:03d}",
                 index=block_idx,
-                start_ms=chunk[0].start_ms,
-                end_ms=chunk[-1].end_ms,
+                start_ms=min(u.start_ms for u in chunk),
+                end_ms=max(u.end_ms for u in chunk),
                 word_count=sum(count_words(u.text) for u in chunk),
                 content_hash=compute_block_content_hash(chunk),
                 utterances=chunk,
@@ -184,7 +190,6 @@ def write_blocks_from_workspace(
             "total_words": sum(b.word_count for b in blocks),
             "asr_source": str(asr_path.relative_to(workspace)),
         }
-        # Clear approvals whose block content_hash no longer matches
         m.approved_blocks = {
             bid: h
             for bid, h in m.approved_blocks.items()

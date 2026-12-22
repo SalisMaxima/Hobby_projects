@@ -110,7 +110,8 @@ class PrimaryAsrConfig(BaseModel):
 class SecondaryAsrConfig(BaseModel):
     enabled: bool = False
     backend: Literal["gguf", "onnx", "nemo"] = "gguf"
-    model: str = "KlangAI/pianissimo-da-gguf"
+    # Empty = backend default (KlangAI/pianissimo-da-onnx or KlangAI/pianissimo-da); non-empty overrides
+    model: str = ""
     gguf_path: str = ""
     transcribe_cli: str = "transcribe-cli"
     disagreement_threshold: float = 0.85
@@ -174,7 +175,7 @@ class Manifest(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
     stages: dict[str, Any] = Field(default_factory=dict)
     approved_blocks: dict[str, str] = Field(default_factory=dict)
-    review_seeds: dict[str, dict[str, str]] = Field(default_factory=dict)
+    review_seeds: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     @field_validator("approved_blocks", mode="before")
     @classmethod
