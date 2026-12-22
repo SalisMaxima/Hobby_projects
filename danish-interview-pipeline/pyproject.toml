@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "danish-interview-pipeline"
+version = "0.1.0"
+description = "100% local Danish life-story interview transcription and LLM polishing pipeline (Linux Mint / RTX 3080 12 GB)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "rich>=13.7",
+    "numpy>=1.26",
+    "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+asr = [
+    "torch",
+    "torchaudio",
+    "transformers>=4.57,<5.11",
+    "accelerate",
+    "silero-vad",
+]
+diarize = [
+    "pyannote.audio>=3.3",
+]
+onnx = [
+    "onnx-asr[cpu,hub]",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+interview-pipe = "interview_pipe.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008", "E501"]

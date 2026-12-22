@@ -1,0 +1,11 @@
+# Struktureret ordliste til præcis stavning af navne, steder og arbejdspladser.
+# Tilføj nye poster løbende under gennemgangen i Stage 4.
+entries:
+  - canonical: "Vester Nebel"
+    misheard_as: ["Vester Næbel", "vester nebel"]
+    category: "sted"
+    notes: "Eksempel: Barndomsby ved Kolding – erstat med rigtige navne"
+  - canonical: "A/S Thomas B. Thrige"
+    misheard_as: ["Thomas B. Trige", "Trige"]
+    category: "arbejdsplads"
+    notes: "Eksempel på virksomhedsnavn – slet eller erstat"

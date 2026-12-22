@@ -1,0 +1,39 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+.venv-*/
+venv/
+
+# Test & lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Local private interview data (never commit recordings or transcripts)
+audio/
+work/
+asr/
+blocks/
+polished/
+review/
+exports/
+manifest.json
+config.yaml
+prompts/glossary.yaml
+prompts/few_shot.yaml
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.opus
+*.gguf
